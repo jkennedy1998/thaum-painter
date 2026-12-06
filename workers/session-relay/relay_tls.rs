@@ -31,6 +31,19 @@ use crate::session_relay::relay_server::{
 /// five seconds is dead to us.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Installs rustls's default `ring` crypto provider exactly once per process.
+/// Relying on rustls's implicit feature-based auto-detection is fragile
+/// across build/test binaries with different Cargo feature unification
+/// (seen live in CI: ambiguous-provider panic in `cargo test --workspace`
+/// despite production builds resolving fine); an explicit, idempotent
+/// install removes that ambiguity for every config built from this module.
+fn ensure_crypto_provider_installed() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// The built-in relay the client lane dials when an invite code is used
 /// without an explicit relay address. The deployed dev relay on JOBO, TLS on
 /// 443. Hosting stays LAN-by-default (the free direct lane); only code-shaped
@@ -186,6 +199,8 @@ fn tls_link(
     host: String,
     extra_roots: Option<Vec<CertificateDer<'static>>>,
 ) -> std::io::Result<RelayClientLink> {
+    ensure_crypto_provider_installed();
+
     // TLS path: keep a socket clone for shutdown/timeout control before the
     // stream takes ownership of its twin.
     let control = socket.try_clone()?;
@@ -310,6 +325,8 @@ impl TlsRelayServerAcceptor {
     /// `privkey.pem`). Refuses anything incomplete so a mis-deploy fails at
     /// boot, not at first connection.
     pub fn from_pem_files(cert_path: &str, key_path: &str) -> std::io::Result<Self> {
+        ensure_crypto_provider_installed();
+
         let certs: Vec<CertificateDer<'static>> = certs(&mut BufReader::new(
             File::open(cert_path).map_err(|error| {
                 std::io::Error::new(error.kind(), format!("relay TLS cert {cert_path}: {error}"))
