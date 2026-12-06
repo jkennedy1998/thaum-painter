@@ -4,7 +4,8 @@
 # Linux and Windows build locally. Mac is built on GitHub's macOS runner from
 # the exact pushed painter + renderer commits, then downloaded into the local
 # mac lane. No build command publishes a GitHub Release or changes the site.
-set -euo pipefail
+echo "TOPDEBUG: script started, shell=$0, args=$*" >&2
+set -xeuo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 painter_root="$(cd "$script_dir/../.." && pwd)"
