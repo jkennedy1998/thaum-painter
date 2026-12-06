@@ -4,8 +4,7 @@
 # Linux and Windows build locally. Mac is built on GitHub's macOS runner from
 # the exact pushed painter + renderer commits, then downloaded into the local
 # mac lane. No build command publishes a GitHub Release or changes the site.
-echo "TOPDEBUG: script started, shell=$0, args=$*" >&2
-set -xeuo pipefail
+set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 painter_root="$(cd "$script_dir/../.." && pwd)"
@@ -20,7 +19,14 @@ github() {
   node "$github_cli" "$@"
 }
 
-source "$HOME/.cargo/env" 2>/dev/null || true
+# Local-dev PATH convenience only: CI already has cargo on PATH via its own
+# toolchain-install step. Captured through a subshell so nothing the sourced
+# file does (including an outright `exit`, seen killing this whole script on
+# a macOS CI runner even behind `|| true`, since `exit` from a sourced file
+# terminates the parent shell rather than just returning non-zero) can ever
+# abort this script.
+cargo_env_path="$(set +e; source "$HOME/.cargo/env" >/dev/null 2>&1; printf '%s' "$PATH")"
+[[ -n "$cargo_env_path" ]] && PATH="$cargo_env_path"
 cd "$painter_root"
 
 fail() {
@@ -54,13 +60,8 @@ build_windows() {
 # Internal CI-only lane builder. A Linux invocation must use build_mac(), which
 # verifies pushed source and asks GitHub's macOS runner for the binary.
 build_mac_local() {
-  echo "DEBUG: build_mac_local start, uname=$(uname -a), pwd=$(pwd), bash=$BASH_VERSION"
   [[ "$(uname -s)" == Darwin ]] || fail "mac-local only runs on macOS CI"
-  echo "DEBUG: darwin check passed, cargo=$(command -v cargo || echo MISSING), rustc=$(command -v rustc || echo MISSING)"
-  set -x
   cargo build --release -p thaum-painter-entrypoint
-  set +x
-  echo "DEBUG: cargo build finished"
   assemble_lane "$builds_root/mac/$lane_name" \
     "$cargo_cache/release/thaum-painter-entrypoint" "thaum painter"
 }
