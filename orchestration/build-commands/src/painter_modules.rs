@@ -9,14 +9,15 @@ use thaum_painter_domain::{
     DisplayProfileModule, GraphicPickerModule, HandSettingsModule, LayersPanelModule,
     LayersPanelState, MaterialPickerModule, PaintCanvasBoundsModule, PaintColorBlockModule,
     PaintColorPickerModule, PaintTool, PainterSelection, SessionPanelModule, SessionPanelState,
-    SharedDocumentDisplayProfile, ToolDef, ToolPreset, ToolState, ToolboxModule, ToolPresetsModule,
+    SharedDocumentDisplayProfile, ToolDef, ToolPreset, ToolPresetsModule, ToolState, ToolboxModule,
 };
 use thaum_renderer_domain::{
     conflicting_actions, effective_bindings, format_raw_input, list_available_glyph_spriteset_ids,
     list_available_typeface_ids, ActionBindingMap, CameraDepthLink, CameraLayersLink,
-    CameraPerspectiveModule, CameraZoomLink, ControlsPanelModule, ControlsProfile, ModuleRect,
-    ModuleRegistry, NumberFieldEdit, ParallaxProfile, PersistedModuleUiState, PerspectiveProfile,
-    RenderQualityProfile, UiCustomizationModule, UiPalette,
+    CameraPerspectiveModule, CameraZoomLink, ControlsPanelModule, ControlsProfile,
+    LayerVisualizerProfile, ModuleRect, ModuleRegistry, NumberFieldEdit, ParallaxProfile,
+    PersistedModuleUiState, PerspectiveProfile, RenderQualityProfile, UiCustomizationModule,
+    UiPalette,
 };
 
 /// Registers every painter module and returns the registry. Shared handles
@@ -37,6 +38,7 @@ pub(crate) fn build_painter_modules(
     ui_palette: &UiPalette,
     camera_perspective_profile: &Rc<RefCell<PerspectiveProfile>>,
     camera_parallax_profile: &Rc<RefCell<ParallaxProfile>>,
+    camera_layer_visualizer_profile: &Rc<RefCell<LayerVisualizerProfile>>,
     camera_depth_link: &Rc<CameraDepthLink>,
     camera_layers_link: &Rc<CameraLayersLink>,
     camera_zoom_link: &Rc<CameraZoomLink>,
@@ -157,17 +159,15 @@ pub(crate) fn build_painter_modules(
         )
         .with_palette(ui_palette.clone()),
     ));
-    modules.register(
-        Box::new(
-            PaintCanvasBoundsModule::new(
-                "paint_canvas_bounds",
-                paint_canvas_viewport.clone(),
-                drawing_space_wheel_mode.clone(),
-                ui_palette.clone(),
-            )
-            .with_background(drawing_space_background.clone(), tool_state.clone()),
-        ),
-    );
+    modules.register(Box::new(
+        PaintCanvasBoundsModule::new(
+            "paint_canvas_bounds",
+            paint_canvas_viewport.clone(),
+            drawing_space_wheel_mode.clone(),
+            ui_palette.clone(),
+        )
+        .with_background(drawing_space_background.clone(), tool_state.clone()),
+    ));
     modules.register(Box::new(
         LayersPanelModule::new(
             "painter_layers_panel",
@@ -209,6 +209,7 @@ pub(crate) fn build_painter_modules(
             },
             camera_perspective_profile.clone(),
             camera_parallax_profile.clone(),
+            camera_layer_visualizer_profile.clone(),
             camera_depth_link.clone(),
             camera_layers_link.clone(),
             camera_zoom_link.clone(),
@@ -329,12 +330,7 @@ pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
         y1: i32,
         hidden: bool,
     ) -> PersistedModuleUiState {
-        PersistedModuleUiState::new(
-            module_id,
-            ModuleRect { x0, y0, x1, y1 },
-            false,
-            hidden,
-        )
+        PersistedModuleUiState::new(module_id, ModuleRect { x0, y0, x1, y1 }, false, hidden)
     }
     vec![
         at("painter_toolbox", -80, 14, -65, 24, false),
@@ -348,8 +344,8 @@ pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
         at("paint_canvas_bounds", -41, -25, 7, 24, false),
         at("painter_layers_panel", -80, -25, -42, -5, false),
         at("painter_camera_perspective", 8, -25, 36, -11, false),
-        at("painter_ui_customization", 37, 6, 62, 19, false),
-        at("painter_display_profile", 63, -6, 80, 2, false),
+        at("painter_ui_customization", 37, 6, 62, 19, true),
+        at("painter_display_profile", 63, -6, 80, 2, true),
         at("painter_controls_panel", 8, 14, 36, 34, true),
     ]
 }
@@ -366,5 +362,20 @@ mod tests {
             .expect("the color palette belongs in the default layout");
 
         assert!(palette.is_hidden);
+    }
+
+    #[test]
+    fn default_layout_starts_display_and_ui_colors_closed() {
+        let layout = default_module_layout();
+        for module_id in ["painter_display_profile", "painter_ui_customization"] {
+            assert!(
+                layout
+                    .iter()
+                    .find(|state| state.module_id == module_id)
+                    .expect("the release-default module belongs in the layout")
+                    .is_hidden,
+                "{module_id} starts closed"
+            );
+        }
     }
 }

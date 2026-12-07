@@ -679,8 +679,8 @@ mod tests {
         let preset_y = preset_row_y(&presets, 0);
         click(&mut presets, 3, preset_y, ModulePointerButton::Right);
         click(&mut presets, 3, preset_y, ModulePointerButton::Right);
-        assert_eq!(presets.presets.borrow().len(), 1);
-        assert_eq!(store.borrow().len(), 1);
+        assert_eq!(presets.presets.borrow().len(), 2);
+        assert_eq!(store.borrow().len(), 2);
         assert_eq!(store.borrow()[0].left.tool, "brush");
     }
 
@@ -689,7 +689,7 @@ mod tests {
         let (_, _, mut presets) = module_with(crate::tool_presets::starter_presets());
         let preset_y = preset_row_y(&presets, 0);
         click(&mut presets, 3, preset_y, ModulePointerButton::Right);
-        assert_eq!(presets.presets.borrow().len(), 2);
+        assert_eq!(presets.presets.borrow().len(), 3);
         assert!(presets.rename.is_none());
     }
 
@@ -698,7 +698,7 @@ mod tests {
         let (_, _, mut presets) = module_with(crate::tool_presets::starter_presets());
         let outside_y = presets.rect.y1 + 5;
         click(&mut presets, 3, outside_y, ModulePointerButton::Left);
-        assert_eq!(presets.presets.borrow().len(), 2);
+        assert_eq!(presets.presets.borrow().len(), 3);
     }
 
     #[test]
@@ -717,6 +717,7 @@ mod tests {
         assert!(glyphs.contains('['));
         assert!(glyphs.contains('1'));
         assert!(glyphs.contains('2'));
+        assert!(glyphs.contains('3'));
     }
 
     /// The panel's real placement is left of the origin (x0 = -41); a
@@ -728,24 +729,24 @@ mod tests {
         let (_, _, mut presets) = module_with(crate::tool_presets::starter_presets());
         assert!(!presets.save_options_open);
         // Collapsed: preset rows, SAVE, and the save-options line.
-        assert_eq!(presets.row_heights().count(), 2 + 2);
+        assert_eq!(presets.row_heights().count(), 3 + 2);
         open_save_options(&mut presets);
         assert!(presets.save_options_open);
         // Expanded: every registry toggle row joins the stack.
-        assert_eq!(presets.row_heights().count(), 2 + 2 + HAND_FIELDS.len());
+        assert_eq!(presets.row_heights().count(), 3 + 2 + HAND_FIELDS.len());
         open_save_options(&mut presets);
         assert!(!presets.save_options_open);
-        assert_eq!(presets.row_heights().count(), 2 + 2);
+        assert_eq!(presets.row_heights().count(), 3 + 2);
     }
 
     #[test]
     fn save_options_collapsed_by_default_and_clicks_land_on_the_right_rows() {
         let (_, _, mut presets) = module_with(crate::tool_presets::starter_presets());
-        // Top of the panel is preset 0; below the two presets sit SAVE then
-        // the save-options line. A click on SAVE must not flip the toggle.
+        // Top of the panel is preset 0; below the three presets sit SAVE
+        // then the save-options line. A click on SAVE must not flip the toggle.
         let save_y = save_row_y(&presets);
         click(&mut presets, 3, save_y, ModulePointerButton::Left);
-        assert_eq!(presets.presets.borrow().len(), 3);
+        assert_eq!(presets.presets.borrow().len(), 4);
         // And the line below SAVE is the save-options line, not a toggle
         // (the save click grew the list, so the line moved down one).
         let options_y = row_y(&presets, presets.presets.borrow().len() + 1);
@@ -785,7 +786,7 @@ mod tests {
         assert!(glyphs.contains('E'));
         assert!(glyphs.contains('o')); // "save options" collapsed line
         assert!(glyphs.contains('◆'));
-        assert_eq!(store.borrow().len(), 2);
+        assert_eq!(store.borrow().len(), 3);
     }
 
     #[test]

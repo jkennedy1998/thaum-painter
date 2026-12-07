@@ -5,8 +5,14 @@
 //! to work within the same stroke"). Each buffer is seeded from its cell's
 //! currently authored glyph (or blank, for an additive press on an empty
 //! cell); release commits whatever glyph each changed buffer resolves to.
-//! Color and weight are never touched by a stroke — out of scope for the
-//! interaction entirely, not merely lock-gated (J 2026-11-08).
+//! Weight is never touched by a stroke. Color was originally out of scope
+//! too (J 2026-11-08), but J 2026-12-06 reopened that scoping decision:
+//! additive strokes (never subtractive) now also resolve a blended color,
+//! ratio-driven by [`DetailerStroke::color_blend_ratio`] — the fraction of
+//! the cell's own pre-existing ink that this stroke's footprint re-touched.
+//! The actual blend (old color vs. the hand's color, optional nearest-
+//! indexed-color snap) is computed by the caller (`canvas-pointer`, which
+//! owns the document and hand state); this module only tracks the ratio.
 
 use std::collections::BTreeMap;
 
@@ -50,6 +56,12 @@ pub struct DetailerStroke {
     /// that paints and then paints back to exactly its seed has no visible
     /// change and commits nothing, even though pixels moved along the way.
     seed_alpha: Vec<u8>,
+    /// Which subcell pixels this stroke's footprint has painted over, row-
+    /// major, independent of ink level: additive painting over an
+    /// already-saturated seed pixel changes nothing in `buffer`, but it is
+    /// still a re-touch for [`Self::color_blend_ratio`]'s purposes, so this
+    /// tracks "painted here at all," not "ink level changed here."
+    touched: Vec<bool>,
     /// The last subcell footprint start this stroke painted in this buffer,
     /// for interpolating between consecutive samples: a drag crossing a cell
     /// leaves a continuous line, not isolated frames (J 2026-11-09: draw a
@@ -82,6 +94,7 @@ impl DetailerStroke {
             buffer_width: seed.width,
             buffer_height: seed.height,
             seed_alpha: seed.alpha.clone(),
+            touched: vec![false; seed.alpha.len()],
             buffer: seed.alpha,
             changed: false,
             seed_glyph,
@@ -93,24 +106,34 @@ impl DetailerStroke {
         (self.buffer_width, self.buffer_height)
     }
 
-    /// Paints the brush footprint whose top-left subcell pixel is `x`,`y`:
-    /// sizes 1..=3 are solid `size`×`size` blocks, sizes 4 and 5 drop the
-    /// four corner pixels (J 2026-11-09: "1 will be 1 subpixel. 2 will be
-    /// 2x2 subpixel. 3 will be 3x3 subpixel. 4 will be 4x4 subpixels with
-    /// the corners removed. 5x5 with corners removed for the size 5").
-    /// Samples outside the buffer are no-ops, so a footprint anchored near
-    /// or past a cell's edge simply clips to the part that lands inside.
+    /// Paints a circular brush footprint whose top-left subcell pixel is
+    /// `x`,`y`. Brush size is intentionally extensible (up to
+    /// [`crate::tool_state::MAX_BRUSH_SIZE`]), so detail workflows can use
+    /// broad, finger-painting-like swaths without a special Detailer-only
+    /// cap. The integer circle keeps the familiar 1px and 2×2 tips while
+    /// progressively rounding larger sizes. Iteration is clipped to this
+    /// tile before testing the circle, making large programmatic sizes cheap
+    /// at cell-comparison resolution.
     pub fn paint_footprint(&mut self, x: i64, y: i64, size: i32, strength: u8) {
-        let size = size.clamp(1, 5) as i64;
-        for dy in 0..size {
-            for dx in 0..size {
-                if size >= 4
-                    && (dx == 0 || dx == size - 1)
-                    && (dy == 0 || dy == size - 1)
+        let size = size.clamp(1, crate::tool_state::MAX_BRUSH_SIZE) as i64;
+        let min_x = 0.max(-x);
+        let max_x = size.min(self.buffer_width as i64 - x);
+        let min_y = 0.max(-y);
+        let max_y = size.min(self.buffer_height as i64 - y);
+        // In doubled pixel-center coordinates, this is a disc of radius
+        // `(size - 0.5) / 2`: it includes all four cells of a 2×2 tip but
+        // excludes the visually square corners of 3×3 and larger tips.
+        let diameter = 2 * size - 1;
+        let radius_squared = diameter * diameter;
+        for dy in min_y..max_y {
+            let from_center_y = 2 * dy - (size - 1);
+            for dx in min_x..max_x {
+                let from_center_x = 2 * dx - (size - 1);
+                if 4 * (from_center_x * from_center_x + from_center_y * from_center_y)
+                    <= radius_squared
                 {
-                    continue;
+                    self.paint(x + dx, y + dy, strength);
                 }
-                self.paint(x + dx, y + dy, strength);
             }
         }
     }
@@ -123,6 +146,7 @@ impl DetailerStroke {
             return;
         }
         let index = y as usize * self.buffer_width + x as usize;
+        self.touched[index] = true;
         let before = self.buffer[index];
         self.buffer[index] = match self.mode {
             DetailerMode::Additive => before.saturating_add(strength),
@@ -144,6 +168,30 @@ impl DetailerStroke {
     /// may commit a glyph.
     pub fn visibly_changed(&self) -> bool {
         self.buffer != self.seed_alpha
+    }
+
+    /// The fraction of this cell's own pre-existing ink that this stroke's
+    /// footprint has re-touched — not the fraction of the whole subcell
+    /// grid (J 2026-12-06: tracing exactly over an already-inked shape's own
+    /// pixels is a 100% ratio even though that shape may cover only a small
+    /// part of the grid). `0.0` is "none of the existing ink was touched"
+    /// (stay at the old color); `1.0` is "every existing-ink pixel was
+    /// touched" (go fully to the new color). A cell with no existing ink at
+    /// all (seed is fully blank — nothing old to preserve) returns `1.0`.
+    /// Meaningless for subtractive strokes, which never touch color at all;
+    /// the caller gates on mode, not this function.
+    pub fn color_blend_ratio(&self) -> f32 {
+        let existing_ink = self.seed_alpha.iter().filter(|&&alpha| alpha > 0).count();
+        if existing_ink == 0 {
+            return 1.0;
+        }
+        let touched_existing_ink = self
+            .seed_alpha
+            .iter()
+            .zip(&self.touched)
+            .filter(|(&alpha, &touched)| alpha > 0 && touched)
+            .count();
+        touched_existing_ink as f32 / existing_ink as f32
     }
 
     /// Paints the brush footprint with top-left at `x`,`y` and interpolates
@@ -213,6 +261,12 @@ impl DetailerStroke {
     /// "ideally snap to nearest which might be the cell that is currently
     /// authored and that's ok").
     pub fn resolve(&self, fade: &ShapeFade) -> Option<(char, CellWeight)> {
+        // A saturated additive footprint can be a color-only edit: there is
+        // no new glyph shape to resolve, so preserve the authored glyph and
+        // weight while the caller supplies its coverage-ratio color.
+        if !self.visibly_changed() && self.seed_glyph.is_some() {
+            return self.seed_glyph.map(|glyph| (glyph, self.weight));
+        }
         // Two resolve bars, both from J 2026-11-09:
         // - additive strokes resolve against inked glyphs only (the blank
         //   tile is every sparse mark's nearest neighbor and would make
@@ -233,10 +287,7 @@ impl DetailerStroke {
         if self.multi_weight {
             match self.mode {
                 DetailerMode::Additive => {
-                    fade.nearest_inked_glyph_across_weights_excluding(
-                        &self.tile(),
-                        self.seed_glyph,
-                    )
+                    fade.nearest_inked_glyph_across_weights_excluding(&self.tile(), self.seed_glyph)
                 }
                 DetailerMode::Subtractive => {
                     fade.nearest_glyph_across_weights_excluding(&self.tile(), self.seed_glyph)
@@ -273,6 +324,11 @@ pub struct DetailerCommit {
     /// when the resolve stayed weight-scoped, or the winning glyph's own
     /// weight on a cross-weight resolve (J 2026-11-09 multi-weight).
     pub weight: CellWeight,
+    /// The blended color an additive stroke resolved, if any (J 2026-12-06).
+    /// `None` for subtractive strokes, a locked color channel, or a cell
+    /// with no prior raster at all — every case where color stays exactly
+    /// as the graphic-only commit already leaves it.
+    pub color: Option<[u8; 3]>,
 }
 
 /// Shared live state between the canvas target selector, detail grid, and
@@ -291,9 +347,11 @@ pub struct DetailerSession {
     /// One in-progress buffer per cell the stroke has crossed, keyed by
     /// that cell. Re-entering a cell keeps its live buffer.
     strokes: BTreeMap<CellPoint, DetailerStroke>,
-    /// Each stroke's live resolved (glyph, weight), for preview and release
-    /// commit.
-    pending: BTreeMap<CellPoint, (char, CellWeight)>,
+    /// Each stroke's live resolved (glyph, weight, color), for preview and
+    /// release commit. Color is `None` whenever it does not apply (see
+    /// [`DetailerCommit::color`]) — live preview and the final commit
+    /// always read the exact same resolved value.
+    pending: BTreeMap<CellPoint, (char, CellWeight, Option<[u8; 3]>)>,
     /// Queued graphic-only writes from the last release, keyed by cell.
     pending_commits: BTreeMap<CellPoint, DetailerCommit>,
 }
@@ -308,16 +366,16 @@ impl DetailerSession {
     pub fn begin(
         &mut self,
         stroke: DetailerStroke,
-        resolve: impl FnOnce(&DetailerStroke) -> Option<(char, CellWeight)>,
+        resolve: impl FnOnce(&DetailerStroke) -> Option<(char, CellWeight, Option<[u8; 3]>)>,
     ) {
         if self.active.is_none() {
             self.active = Some(stroke.hand);
             self.stroke_mode = Some(stroke.mode);
         }
-        // A freshly seeded buffer has not moved ink yet: it previews and
-        // commits nothing, even though its resolve (seed glyph barred) would
-        // name some other glyph. Only an actual paint puts a cell on the
-        // preview/commit track.
+        // A freshly seeded buffer has not moved ink yet, so it still
+        // previews and commits nothing. The first painted sample may however
+        // be a color-only saturated-additive edit; `paint_samples` resolves
+        // that intentionally.
         if stroke.visibly_changed() {
             if let Some(resolved) = resolve(&stroke) {
                 self.pending.insert(stroke.position, resolved);
@@ -354,23 +412,18 @@ impl DetailerSession {
             .map(|stroke| stroke.buffer_dimensions())
     }
 
-    pub fn pending_at(&self, position: &CellPoint) -> Option<(char, CellWeight)> {
+    pub fn pending_at(&self, position: &CellPoint) -> Option<(char, CellWeight, Option<[u8; 3]>)> {
         self.pending.get(position).copied()
     }
 
-    /// Every changed cell's live candidate: exactly what release would
-    /// write, one (position, glyph, weight) per crossed cell whose buffer
-    /// actually moved ink and resolved. Untouched cells preview nothing —
-    /// a buffer still at its seed has nothing to show yet.
-    pub fn pending_previews(&self) -> Vec<(CellPoint, char, CellWeight)> {
+    /// Every live candidate: exactly what release would write, one
+    /// (position, glyph, weight, color) per crossed cell with either a
+    /// graphic change or a saturated-additive color-only change. Untouched
+    /// cells never enter `pending`.
+    pub fn pending_previews(&self) -> Vec<(CellPoint, char, CellWeight, Option<[u8; 3]>)> {
         self.pending
             .iter()
-            .filter(|(position, _)| {
-                self.strokes
-                    .get(position)
-                    .is_some_and(|stroke| stroke.visibly_changed())
-            })
-            .map(|(p, (g, w))| (*p, *g, *w))
+            .map(|(p, (g, w, c))| (*p, *g, *w, *c))
             .collect()
     }
 
@@ -383,14 +436,9 @@ impl DetailerSession {
         x: usize,
         y: usize,
         strength: u8,
-        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight)>,
+        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight, Option<[u8; 3]>)>,
     ) {
-        self.paint_samples(
-            [(position, x as i64, y as i64)],
-            1,
-            strength,
-            resolve,
-        );
+        self.paint_samples([(position, x as i64, y as i64)], 1, strength, resolve);
     }
 
     /// Paints one brush footprint sample per entry: each sample names its
@@ -409,7 +457,7 @@ impl DetailerSession {
         samples: impl IntoIterator<Item = (CellPoint, i64, i64)>,
         brush_size: i32,
         strength: u8,
-        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight)>,
+        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight, Option<[u8; 3]>)>,
     ) {
         for (position, x, y) in samples {
             let resolved = {
@@ -417,11 +465,9 @@ impl DetailerSession {
                     continue;
                 };
                 stroke.paint_line_to(x, y, brush_size, strength);
-                if stroke.visibly_changed() {
-                    resolve(stroke)
-                } else {
-                    None
-                }
+                // The resolver distinguishes a truly untouched/saturated
+                // no-op from a color-only saturated-additive re-touch.
+                resolve(stroke)
             };
             match resolved {
                 Some(graphic) => {
@@ -445,7 +491,7 @@ impl DetailerSession {
         local_y: f32,
         brush_size: i32,
         strength: u8,
-        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight)>,
+        resolve: impl Fn(&DetailerStroke) -> Option<(char, CellWeight, Option<[u8; 3]>)>,
     ) {
         let (pointer_x, pointer_y) = {
             let Some(stroke) = self.strokes.get(&position) else {
@@ -476,24 +522,26 @@ impl DetailerSession {
         }
     }
 
-    /// Ends the active direct-canvas drag. Every cell whose buffer actually
-    /// moved off its seed queues one graphic-only commit; buffers the drag
-    /// never changed (a fast click, a re-crossed cell) queue nothing, and a
-    /// buffer with no resolved glyph never writes.
+    /// Ends the active direct-canvas drag. Every cell with a graphic change
+    /// or a resolved saturated-additive color change queues one commit;
+    /// untouched/no-op buffers queue nothing.
     pub fn finish(&mut self) {
         let strokes = std::mem::take(&mut self.strokes);
         for (position, stroke) in strokes {
             let resolved = self.pending.get(&position).copied();
-            if let (true, Some((graphic, weight))) = (stroke.visibly_changed(), resolved) {
-                self.pending_commits.insert(
-                    position,
-                    DetailerCommit {
-                        hand: stroke.hand,
+            if let Some((graphic, weight, color)) = resolved {
+                if stroke.visibly_changed() || color.is_some() {
+                    self.pending_commits.insert(
                         position,
-                        graphic,
-                        weight,
-                    },
-                );
+                        DetailerCommit {
+                            hand: stroke.hand,
+                            position,
+                            graphic,
+                            weight,
+                            color,
+                        },
+                    );
+                }
             }
         }
         self.pending.clear();
@@ -588,12 +636,20 @@ mod tests {
         let mut vertical = bar_stroke();
         vertical.paint_line_to(1, 1, 1, 255);
         vertical.paint_line_to(1, 2, 1, 255);
-        assert_eq!(vertical.resolve(&fade).map(|(g, _)| g), Some('|'), "vertical segment");
+        assert_eq!(
+            vertical.resolve(&fade).map(|(g, _)| g),
+            Some('|'),
+            "vertical segment"
+        );
 
         let mut horizontal = bar_stroke();
         horizontal.paint_line_to(1, 1, 1, 255);
         horizontal.paint_line_to(2, 1, 1, 255);
-        assert_eq!(horizontal.resolve(&fade).map(|(g, _)| g), Some('-'), "horizontal segment");
+        assert_eq!(
+            horizontal.resolve(&fade).map(|(g, _)| g),
+            Some('-'),
+            "horizontal segment"
+        );
 
         assert_ne!(
             vertical.resolve(&fade),
@@ -652,7 +708,9 @@ mod tests {
             DetailerMode::Additive,
             CellWeight::ONE,
             false,
-            seed.clone(), None);
+            seed.clone(),
+            None,
+        );
         assert_eq!(stroke.tile(), seed);
         assert_eq!(stroke.buffer_dimensions(), (BUFFER_WIDTH, BUFFER_HEIGHT));
     }
@@ -665,7 +723,9 @@ mod tests {
             DetailerMode::Additive,
             CellWeight::ONE,
             false,
-            flat_tile(200), None);
+            flat_tile(200),
+            None,
+        );
         stroke.paint(0, 0, 40);
         assert_eq!(stroke.tile().alpha[0], 240);
         stroke.paint(0, 0, 40);
@@ -680,7 +740,9 @@ mod tests {
             DetailerMode::Subtractive,
             CellWeight::ONE,
             false,
-            flat_tile(20), None);
+            flat_tile(20),
+            None,
+        );
         stroke.paint(0, 0, 15);
         assert_eq!(stroke.tile().alpha[0], 5);
         stroke.paint(0, 0, 15);
@@ -695,7 +757,9 @@ mod tests {
             DetailerMode::Additive,
             CellWeight::ONE,
             false,
-            flat_tile(0), None);
+            flat_tile(0),
+            None,
+        );
         stroke.paint(BUFFER_WIDTH as i64, 0, 255);
         stroke.paint(0, BUFFER_HEIGHT as i64, 255);
         assert_eq!(stroke.tile(), flat_tile(0));
@@ -717,7 +781,9 @@ mod tests {
             DetailerMode::Additive,
             CellWeight::ONE,
             false,
-            flat_tile(0), None);
+            flat_tile(0),
+            None,
+        );
         assert_eq!(
             stroke.resolve(&fade).map(|(g, _)| g),
             Some('#'),
@@ -745,7 +811,9 @@ mod tests {
             DetailerMode::Subtractive,
             CellWeight::ONE,
             false,
-            flat_tile(255), None);
+            flat_tile(255),
+            None,
+        );
         assert_eq!(stroke.resolve(&fade).map(|(g, _)| g), Some('#'));
 
         for y in 0..BUFFER_HEIGHT {
@@ -796,7 +864,9 @@ mod tests {
             DetailerMode::Additive,
             CellWeight::ZERO,
             false,
-            flat_tile(128), None);
+            flat_tile(128),
+            None,
+        );
         let resolved = stroke.resolve(&fade).unwrap().0;
         assert_ne!(resolved, 'm', "weight ZERO's graph has no 'm' node to find");
     }
@@ -814,7 +884,7 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         // A fresh seed has not moved ink: it previews nothing yet, even
         // though its resolve (seed barred) would name some other glyph.
@@ -822,9 +892,12 @@ mod tests {
         assert_eq!(session.active_hand(), Some(PaintHand::Left));
 
         session.paint_at(point(), 0, 0, 255, |stroke| {
-            (stroke.tile().alpha[0] == 255).then_some(('#', CellWeight::ONE))
+            (stroke.tile().alpha[0] == 255).then_some(('#', CellWeight::ONE, None))
         });
-        assert_eq!(session.pending_at(&point()), Some(('#', CellWeight::ONE)));
+        assert_eq!(
+            session.pending_at(&point()),
+            Some(('#', CellWeight::ONE, None))
+        );
 
         session.finish();
         assert!(!session.is_active());
@@ -836,9 +909,13 @@ mod tests {
                 position: point(),
                 graphic: '#',
                 weight: CellWeight::ONE,
+                color: None,
             }]
         );
-        assert!(session.take_pending_commits().is_empty(), "release queues once");
+        assert!(
+            session.take_pending_commits().is_empty(),
+            "release queues once"
+        );
     }
 
     #[test]
@@ -854,12 +931,12 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         // Paint and then subtract back to the exact seed value: the buffer
         // ends where it began, but the stroke did move ink, so it commits.
-        session.paint_at(point(), 0, 0, 255, |_| Some(('.', CellWeight::ONE)));
-        session.paint_at(point(), 0, 0, 255, |_| Some(('.', CellWeight::ONE)));
+        session.paint_at(point(), 0, 0, 255, |_| Some(('.', CellWeight::ONE, None)));
+        session.paint_at(point(), 0, 0, 255, |_| Some(('.', CellWeight::ONE, None)));
         session.finish();
         assert_eq!(session.take_pending_commits().len(), 1);
     }
@@ -877,9 +954,9 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
-        session.paint_at(point(), 0, 0, 120, |_| Some(('.', CellWeight::ONE)));
+        session.paint_at(point(), 0, 0, 120, |_| Some(('.', CellWeight::ONE, None)));
         let half_inked = session.strokes[&point()].tile().alpha[0];
 
         // The drag leaves and re-crosses the same cell: its buffer keeps
@@ -894,10 +971,10 @@ mod tests {
                 flat_tile(255),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         assert_eq!(session.strokes[&point()].tile().alpha[0], half_inked);
-        session.paint_at(point(), 0, 0, 135, |_| Some(('.', CellWeight::ONE)));
+        session.paint_at(point(), 0, 0, 135, |_| Some(('.', CellWeight::ONE, None)));
         assert_eq!(session.strokes[&point()].tile().alpha[0], 255);
     }
 
@@ -916,10 +993,14 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         session.paint_at_cell_local(here, 0.99, 0.99, 1, 255, |stroke| {
-            Some(if stroke.changed() { ('#', CellWeight::ONE) } else { ('.', CellWeight::ONE) })
+            Some(if stroke.changed() {
+                ('#', CellWeight::ONE, None)
+            } else {
+                ('.', CellWeight::ONE, None)
+            })
         });
         // The drag crosses into a second cell and changes it too.
         session.begin(
@@ -932,10 +1013,14 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         session.paint_at_cell_local(there, 0.5, 0.5, 1, 255, |stroke| {
-            Some(if stroke.changed() { ('#', CellWeight::ONE) } else { ('.', CellWeight::ONE) })
+            Some(if stroke.changed() {
+                ('#', CellWeight::ONE, None)
+            } else {
+                ('.', CellWeight::ONE, None)
+            })
         });
         assert_eq!(session.pending_previews().len(), 2);
 
@@ -948,12 +1033,14 @@ mod tests {
                     position: here,
                     graphic: '#',
                     weight: CellWeight::ONE,
+                    color: None,
                 },
                 DetailerCommit {
                     hand: PaintHand::Left,
                     position: there,
                     graphic: '#',
                     weight: CellWeight::ONE,
+                    color: None,
                 },
             ],
             "commits come back in cell order, one per changed buffer"
@@ -962,10 +1049,9 @@ mod tests {
 
     #[test]
     fn the_brush_footprint_scales_down_into_the_subpixel_buffer() {
-        // J 2026-11-09: "1 will be 1 subpixel. 2 will be 2x2 subpixel.
-        // 3 will be 3x3 subpixel. 4 will be 4x4 subpixels with the corners
-        // removed. 5x5 with corners removed for the size 5." The footprint
-        // anchors at its top-left subpixel and clips at the buffer's edges.
+        // The round footprint anchors at its top-left subpixel and clips at
+        // the buffer's edges. Its small tips remain precise while 3+ omit
+        // square-looking corners.
         const W: usize = 8;
         let blank = || GlyphTileRaster {
             width: W,
@@ -979,7 +1065,9 @@ mod tests {
                 DetailerMode::Additive,
                 CellWeight::ONE,
                 false,
-                blank(), None);
+                blank(),
+                None,
+            );
             stroke.paint_footprint(x, y, size, 255);
             stroke.tile()
         };
@@ -997,6 +1085,18 @@ mod tests {
             }
         }
         assert_eq!(painted(1, 1, 2), expected);
+
+        // Size 3 is the first visibly round tip: its four square corners
+        // stay out while center and cardinal pixels land.
+        let mut expected = blank();
+        for y in 0..3 {
+            for x in 0..3 {
+                if !(x == 0 || x == 2) || !(y == 0 || y == 2) {
+                    expected.alpha[y * W + x] = 255;
+                }
+            }
+        }
+        assert_eq!(painted(0, 0, 3), expected);
 
         // Size 4 paints the 4x4 block minus its four corners (12 pixels).
         let mut expected = blank();
@@ -1024,6 +1124,9 @@ mod tests {
 
         // A footprint anchored past the buffer's edge clips, never panics.
         assert_ne!(painted(W as i64 - 1, 2, 5), blank());
+        // Large programmatic tips clip their iteration to the tile instead
+        // of falling back to the old 5px cap.
+        assert_ne!(painted(-20, -20, 45), blank());
     }
 
     /// J 2026-11-09: "if i press the corner of a cell it should draw 1 cell
@@ -1050,7 +1153,10 @@ mod tests {
         let mut session = DetailerSession::default();
         // Seed two cells that share an edge: the pointer's cell and its left
         // neighbor, both blank at comparison resolution.
-        for position in [CellPoint { x: 0, y: 0, z: 0 }, CellPoint { x: 1, y: 0, z: 0 }] {
+        for position in [
+            CellPoint { x: 0, y: 0, z: 0 },
+            CellPoint { x: 1, y: 0, z: 0 },
+        ] {
             session.begin(
                 DetailerStroke::begin(
                     PaintHand::Left,
@@ -1061,7 +1167,7 @@ mod tests {
                     flat_tile(0),
                     None,
                 ),
-                |_| Some(('.', CellWeight::ONE)),
+                |_| Some(('.', CellWeight::ONE, None)),
             );
         }
         // Size 2 anchored exactly on the shared boundary: one subpixel column
@@ -1073,13 +1179,25 @@ mod tests {
             ],
             2,
             255,
-            |_| Some(('#', CellWeight::ONE)),
+            |_| Some(('#', CellWeight::ONE, None)),
         );
         let left = session.pending_at(&CellPoint { x: 0, y: 0, z: 0 });
         let right = session.pending_at(&CellPoint { x: 1, y: 0, z: 0 });
-        assert_eq!(left, Some(('#', CellWeight::ONE)), "left cell keeps its half of the footprint");
-        assert_eq!(right, Some(('#', CellWeight::ONE)), "right cell keeps its half of the footprint");
-        assert_eq!(fade.nearest_glyph_at_weight_excluding(&flat_tile(0), CellWeight::ONE, None).is_some(), true);
+        assert_eq!(
+            left,
+            Some(('#', CellWeight::ONE, None)),
+            "left cell keeps its half of the footprint"
+        );
+        assert_eq!(
+            right,
+            Some(('#', CellWeight::ONE, None)),
+            "right cell keeps its half of the footprint"
+        );
+        assert_eq!(
+            fade.nearest_glyph_at_weight_excluding(&flat_tile(0), CellWeight::ONE, None)
+                .is_some(),
+            true
+        );
     }
 
     #[test]
@@ -1095,12 +1213,15 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         session.paint_at_cell_local(point(), 0.99, 0.99, 1, 255, |stroke| {
-            (stroke.tile().alpha[BUFFER_PIXELS - 1] == 255).then_some(('#', CellWeight::ONE))
+            (stroke.tile().alpha[BUFFER_PIXELS - 1] == 255).then_some(('#', CellWeight::ONE, None))
         });
-        assert_eq!(session.pending_at(&point()), Some(('#', CellWeight::ONE)));
+        assert_eq!(
+            session.pending_at(&point()),
+            Some(('#', CellWeight::ONE, None))
+        );
     }
 
     #[test]
@@ -1116,7 +1237,7 @@ mod tests {
                 flat_tile(0),
                 None,
             ),
-            |_| Some(('.', CellWeight::ONE)),
+            |_| Some(('.', CellWeight::ONE, None)),
         );
         session.finish_for_hand(PaintHand::Right);
         assert!(session.is_active());
@@ -1140,5 +1261,81 @@ mod tests {
         );
         session.finish();
         assert!(session.take_pending_commits().is_empty());
+    }
+
+    fn seeded_stroke(seed_ink_indices: &[usize], mode: DetailerMode) -> DetailerStroke {
+        let mut alpha = vec![0u8; BUFFER_PIXELS];
+        for &i in seed_ink_indices {
+            alpha[i] = 255;
+        }
+        DetailerStroke::begin(
+            PaintHand::Left,
+            point(),
+            mode,
+            CellWeight::ONE,
+            false,
+            GlyphTileRaster {
+                width: BUFFER_WIDTH,
+                height: BUFFER_HEIGHT,
+                alpha,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn color_blend_ratio_is_zero_when_the_stroke_never_touches_existing_ink() {
+        let stroke = seeded_stroke(&[5, 6], DetailerMode::Additive);
+        assert_eq!(stroke.color_blend_ratio(), 0.0);
+    }
+
+    #[test]
+    fn color_blend_ratio_is_one_when_every_existing_ink_pixel_is_retouched() {
+        // J 2026-12-06's plus-symbol example: tracing exactly over the
+        // existing shape's own pixels is a full 100% ratio, even though
+        // those two pixels are a small fraction of the whole 16-pixel grid.
+        let mut stroke = seeded_stroke(&[5, 6], DetailerMode::Additive);
+        stroke.paint(1, 1, 255); // index 5
+        stroke.paint(2, 1, 255); // index 6
+        assert_eq!(stroke.color_blend_ratio(), 1.0);
+    }
+
+    #[test]
+    fn color_blend_ratio_is_partial_when_only_some_existing_ink_is_retouched() {
+        let mut stroke = seeded_stroke(&[5, 6, 9, 10], DetailerMode::Additive);
+        stroke.paint(1, 1, 255); // index 5: one of four existing-ink pixels
+        assert_eq!(stroke.color_blend_ratio(), 0.25);
+    }
+
+    #[test]
+    fn color_blend_ratio_ignores_touches_outside_the_existing_ink() {
+        // Painting new ink into previously-blank pixels of the same cell
+        // must not count toward the ratio — only re-touching the cell's own
+        // existing ink does.
+        let mut stroke = seeded_stroke(&[5], DetailerMode::Additive);
+        stroke.paint(0, 0, 255); // index 0: was blank, not existing ink
+        assert_eq!(stroke.color_blend_ratio(), 0.0);
+    }
+
+    #[test]
+    fn color_blend_ratio_is_one_on_a_fully_blank_seed() {
+        // Nothing old to preserve: a cell with no existing ink at all goes
+        // fully to the new color (mirrors the pre-existing blank-cell
+        // fresh-author behavior at the canvas-pointer commit seam).
+        let stroke = seeded_stroke(&[], DetailerMode::Additive);
+        assert_eq!(stroke.color_blend_ratio(), 1.0);
+    }
+
+    #[test]
+    fn color_blend_ratio_counts_repeated_touches_once() {
+        let mut stroke = seeded_stroke(&[5, 6], DetailerMode::Additive);
+        stroke.paint(1, 1, 50);
+        stroke.paint(1, 1, 50);
+        stroke.paint(1, 1, 50);
+        assert_eq!(
+            stroke.color_blend_ratio(),
+            0.5,
+            "one of two existing-ink pixels touched, however many times"
+        );
     }
 }

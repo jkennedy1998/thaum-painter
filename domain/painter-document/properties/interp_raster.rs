@@ -520,7 +520,9 @@ fn blend_colors(
     }
 }
 
-fn lerp_channel(from: u8, to: u8, progress: f32) -> u8 {
+/// Shared with `canvas-pointer`'s Detailer additive color blend — the same
+/// channel-lerp primitive, just driven by a different progress value.
+pub(crate) fn lerp_channel(from: u8, to: u8, progress: f32) -> u8 {
     (from as f32 + (to as f32 - from as f32) * progress)
         .round()
         .clamp(0.0, 255.0) as u8

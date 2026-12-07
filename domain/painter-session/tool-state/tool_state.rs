@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use thaum_renderer_domain::CellFacing;
 use thaum_renderer_domain::{
     shape_fade::fade::ShapeFade, CameraViewOrientation, CellGraphic, CellMaterialId, CellPoint,
@@ -13,6 +15,11 @@ use crate::{
     selection_state::{flood_select_points, PainterSelection, SelectionMode},
     text::{TextLayoutOptions, DEFAULT_TEXT_LAYOUT_OPTIONS},
 };
+/// The shared practical ceiling for programmatic brush sizes. Detailer's
+/// circular stamp clips before iterating, so large values remain bounded by
+/// the typeface tile rather than their nominal square area.
+pub const MAX_BRUSH_SIZE: i32 = 256;
+
 /// Which pointer hand is acting right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintHand {
@@ -196,7 +203,14 @@ pub struct HandState {
     pub graphic: CellGraphic,
     pub color: PaintColor,
     pub weight_index: i64,
+    /// Current equipped tool's size, kept as a direct value for existing
+    /// consumers. `brush_sizes` is canonical; ToolState synchronizes this
+    /// field whenever a hand equips another tool.
     pub brush_size: i32,
+    /// Per-tool remembered brush sizes, keyed by stable `PaintTool::id()`.
+    /// An absent tool uses the standard size of one, keeping future tools
+    /// and legacy snapshots lean.
+    pub brush_sizes: BTreeMap<String, i32>,
     /// Fill tool connectivity (J 2026-10-10): adjacent (cardinal), diagonal
     /// (every in-plane neighbor), or `all` (non-continuous — every matching
     /// cell in the region, no contiguous path required).
@@ -230,6 +244,10 @@ pub struct HandState {
     /// a locked weight channel keeps the resolve scoped to the cell's own
     /// weight ("weight lock forces the weight to stay the same as the cell").
     pub detailer_multi_weight: bool,
+    /// Detailer color-blend toggle (J 2026-12-06): when on, the blended
+    /// additive color snaps to the nearest color in the file's indexed
+    /// palette; when off, the raw ratio-blended color is written unclamped.
+    pub detailer_indexed_color: bool,
     pub edit_channels: EditChannels,
     pub select_channels: SelectChannels,
     pub target: PaintTarget,
@@ -242,18 +260,40 @@ impl Default for HandState {
             color: PaintColor::default(),
             weight_index: 2,
             brush_size: 1,
+            brush_sizes: BTreeMap::new(),
             fill_connectivity: FillConnectivity::Adjacent,
             fill_3d: false,
             pick_opposite_hand: false,
             picker_detail: false,
             detailer_mode: DetailerMode::Additive,
-            detailer_multi_weight: false,
+            // Detailer's broad, cross-weight search is the normal drawing
+            // workflow; the one-weight path remains a deliberate per-hand
+            // precision option (J 2026-12-06).
+            detailer_multi_weight: true,
+            detailer_indexed_color: false,
             stroke_source: None,
             fill_source: None,
             edit_channels: EditChannels::all(),
             select_channels: SelectChannels::all(),
             target: PaintTarget::Image,
         }
+    }
+}
+
+impl HandState {
+    /// The remembered size for one tool, or the standard 1px size when this
+    /// tool has not been adjusted for this hand yet.
+    pub fn brush_size_for_tool(&self, tool: PaintTool) -> i32 {
+        self.brush_sizes
+            .get(tool.id())
+            .copied()
+            .unwrap_or(1)
+            .clamp(1, MAX_BRUSH_SIZE)
+    }
+
+    fn remember_brush_size_for_tool(&mut self, tool: PaintTool, size: i32) {
+        self.brush_sizes
+            .insert(tool.id().to_string(), size.clamp(1, MAX_BRUSH_SIZE));
     }
 }
 
@@ -370,6 +410,12 @@ impl ToolState {
     }
 
     pub fn set_tool_for_hand(&mut self, hand: PaintHand, tool: PaintTool) {
+        let previous_tool = self.tool_for_hand(hand);
+        let hand_state = self.hand_state_mut(hand);
+        // Preserve legacy/direct writers too: before switching, fold the
+        // displayed current size into the previous tool's remembered value.
+        hand_state.remember_brush_size_for_tool(previous_tool, hand_state.brush_size);
+        hand_state.brush_size = hand_state.brush_size_for_tool(tool);
         match hand {
             PaintHand::Left => self.left_tool = tool,
             PaintHand::Right => self.right_tool = tool,
@@ -411,9 +457,21 @@ impl ToolState {
         self.active_hand = hand;
     }
 
+    /// Sets the current equipped tool's remembered size for one hand.
+    /// Switching tools restores that tool's own size instead of leaking this
+    /// value across every brush-like operation.
     pub fn set_brush_size_for_hand(&mut self, hand: PaintHand, brush_size: i32) {
-        self.hand_state_mut(hand).brush_size = brush_size.clamp(1, 5);
+        let tool = self.tool_for_hand(hand);
+        let size = brush_size.clamp(1, MAX_BRUSH_SIZE);
+        let hand_state = self.hand_state_mut(hand);
+        hand_state.remember_brush_size_for_tool(tool, size);
+        hand_state.brush_size = size;
         self.active_hand = hand;
+    }
+
+    /// Reads one hand's size for its currently equipped tool.
+    pub fn brush_size_for_hand(&self, hand: PaintHand) -> i32 {
+        self.hand_state(hand).brush_size
     }
 
     pub fn set_fill_connectivity_for_hand(
@@ -447,6 +505,11 @@ impl ToolState {
 
     pub fn set_detailer_multi_weight_for_hand(&mut self, hand: PaintHand, multi_weight: bool) {
         self.hand_state_mut(hand).detailer_multi_weight = multi_weight;
+        self.active_hand = hand;
+    }
+
+    pub fn set_detailer_indexed_color_for_hand(&mut self, hand: PaintHand, indexed_color: bool) {
+        self.hand_state_mut(hand).detailer_indexed_color = indexed_color;
         self.active_hand = hand;
     }
 
@@ -1250,8 +1313,25 @@ mod tests {
         assert_eq!(tool_state.left_hand.graphic, CellGraphic::Glyph('#'));
         assert_eq!(tool_state.right_hand.graphic, CellGraphic::Glyph(' '));
         assert_eq!(tool_state.left_hand.brush_size, 1);
+        assert!(tool_state.left_hand.detailer_multi_weight);
+        assert!(tool_state.right_hand.detailer_multi_weight);
         assert!(!tool_state.left_hand.fill_3d);
         assert_eq!(tool_state.left_hand.target, PaintTarget::Image);
+    }
+
+    #[test]
+    fn brush_sizes_are_remembered_per_tool_and_allow_large_detailer_values() {
+        let mut tool_state = ToolState::default();
+        tool_state.set_brush_size_for_hand(PaintHand::Left, 4);
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 1);
+
+        tool_state.set_brush_size_for_hand(PaintHand::Left, 45);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 45);
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 4);
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 45);
     }
 
     #[test]
@@ -2442,7 +2522,10 @@ mod tests {
         // Stroke painted the path; fill was skipped, so the interior stays
         // untouched.
         assert!(canvas.get(&point(0, 0)).is_some());
-        assert!(canvas.get(&point(2, 2)).is_none(), "fill skipped, interior empty");
+        assert!(
+            canvas.get(&point(2, 2)).is_none(),
+            "fill skipped, interior empty"
+        );
     }
 
     #[test]

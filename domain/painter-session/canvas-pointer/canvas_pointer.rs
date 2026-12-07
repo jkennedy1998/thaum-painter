@@ -44,11 +44,12 @@ use crate::{
     brush::{self, Canvas, PaintedCell},
     clipboard::WorldCopyData,
     detailer_stroke::{DetailerSession, DetailerStroke},
-    tool_state::DetailerMode,
     fill::CanvasBounds,
+    interp_raster::lerp_channel,
     lasso_stroke::{
         build_lasso_path_cell_group, build_lasso_preview_cell_groups, LassoPreviewCell, LassoStroke,
     },
+    legacy_indexed_palette::nearest_indexed_rgb,
     paint_color::PaintColor,
     painter_tools::shared::{drag_behavior, selection_behavior, DragBehavior},
     render_space::resolve_painted_shader_stack,
@@ -60,10 +61,11 @@ use crate::{
     },
     storage::{SharedDocumentPaths, SharedDocumentRuntime},
     text_entry::TextEntryState,
+    tool_state::DetailerMode,
     tool_state::{PaintHand, PaintTarget, ToolState},
     vector_construction::{
-        build_vector_preview_cell_groups, commit_vector_construction, vector_preview_cells, HandleEnd,
-        VectorConstruction, VectorSelection,
+        build_vector_preview_cell_groups, commit_vector_construction, vector_preview_cells,
+        HandleEnd, VectorConstruction, VectorSelection,
     },
 };
 
@@ -361,13 +363,77 @@ fn detailer_seed_for_position(
 /// A locked weight channel forces the resolve to stay scoped to the cell's
 /// own weight (J 2026-11-09: "weight lock forces the weight to stay the
 /// same as the cell and keeps the other authored changes (character)").
-fn detailer_multi_weight_for_hand(
-    ctx: &CanvasPointerContext<'_>,
-    hand: PaintHand,
-) -> bool {
+fn detailer_multi_weight_for_hand(ctx: &CanvasPointerContext<'_>, hand: PaintHand) -> bool {
     let state = ctx.tool_state.borrow();
     let hand_state = state.hand_state(hand);
     hand_state.detailer_multi_weight && hand_state.edit_channels.weight
+}
+
+/// Detailer's additive color resolve (J 2026-12-06): blends the cell's
+/// existing color toward the acting hand's color by
+/// `stroke.color_blend_ratio()` — the fraction of the cell's own
+/// pre-existing ink this stroke re-touched, never a flat 50%. Subtractive
+/// strokes and a locked color channel never touch color at all (`None`,
+/// meaning "leave color exactly as the graphic-only commit already does").
+/// A cell with no prior raster at all also returns `None`: the existing
+/// fresh-authored-cell path already writes the hand's color at 100% for
+/// that case, which is what a `1.0` ratio would produce anyway. Shared by
+/// every call site that builds a `DetailerStroke`/`DetailerSession` resolve
+/// closure, so the live preview and the final commit are always the exact
+/// same compute, never two parallel implementations.
+fn resolve_detailer_additive_color(
+    ctx: &CanvasPointerContext<'_>,
+    stroke: &DetailerStroke,
+) -> Option<[u8; 3]> {
+    if stroke.mode != DetailerMode::Additive {
+        return None;
+    }
+    let old_cell = ctx.canvas.get(&stroke.position)?;
+    let tool_state = ctx.tool_state.borrow();
+    let hand_state = tool_state.hand_state(stroke.hand);
+    if !hand_state.edit_channels.color {
+        return None;
+    }
+    let (old_r, old_g, old_b) = old_cell.color.preview_rgb();
+    let (new_r, new_g, new_b) = hand_state.color.preview_rgb();
+    let ratio = stroke.color_blend_ratio();
+    // A stroke that only adds into previously blank subcells has no old ink
+    // coverage to replace, so preserve the authored color representation
+    // exactly (including materials/slots) rather than rewriting an equal RGB
+    // approximation as FlatRgb.
+    if ratio == 0.0 {
+        return None;
+    }
+    let blended = [
+        lerp_channel(old_r, new_r, ratio),
+        lerp_channel(old_g, new_g, ratio),
+        lerp_channel(old_b, new_b, ratio),
+    ];
+    let resolved = if hand_state.detailer_indexed_color {
+        nearest_indexed_rgb(blended, &tool_state.file_palette)
+    } else {
+        blended
+    };
+    // A saturated re-touch in the same resolved color is a true no-op; do
+    // not manufacture a color-only commit just because it touched old ink.
+    (resolved != [old_r, old_g, old_b]).then_some(resolved)
+}
+
+/// The single Detailer candidate path used by both live preview and release.
+/// Saturated additive re-touches may change only color: keep their authored
+/// glyph/weight, but resolve/commit the coverage-ratio color. A stroke that
+/// has neither a graphic nor color change remains absent.
+fn resolve_detailer_candidate(
+    ctx: &CanvasPointerContext<'_>,
+    fade: &ShapeFade,
+    stroke: &DetailerStroke,
+) -> Option<(char, thaum_renderer_domain::CellWeight, Option<[u8; 3]>)> {
+    let color = resolve_detailer_additive_color(ctx, stroke);
+    if !stroke.visibly_changed() && color.is_none() {
+        return None;
+    }
+    let (glyph, weight) = stroke.resolve(fade)?;
+    Some((glyph, weight, color))
 }
 
 /// What one vector-construction press grabbed: the drag phases route off
@@ -526,7 +592,9 @@ impl CanvasPointerStrokes {
 
     fn vector_session_mut_or_insert(&mut self, hand: PaintHand) -> &mut VectorPointerSession {
         match hand {
-            PaintHand::Left => self.left_vector.get_or_insert_with(|| VectorPointerSession::new(hand)),
+            PaintHand::Left => self
+                .left_vector
+                .get_or_insert_with(|| VectorPointerSession::new(hand)),
             PaintHand::Right => self
                 .right_vector
                 .get_or_insert_with(|| VectorPointerSession::new(hand)),
@@ -536,7 +604,8 @@ impl CanvasPointerStrokes {
     /// A read-only peek at `hand`'s open vector construction — tests and any
     /// future status readout; only commit mutates through the session take.
     pub fn vector_construction_for(&self, hand: PaintHand) -> Option<&VectorConstruction> {
-        self.vector_session(hand).map(|session| &session.construction)
+        self.vector_session(hand)
+            .map(|session| &session.construction)
     }
 
     /// Whether any hand has an open vector construction session — the
@@ -655,14 +724,12 @@ impl CanvasPointerStrokes {
             {
                 let pending = pending.unwrap();
                 let empty = self.vector_session_mut(hand).is_some_and(|session| {
-                    session
-                        .construction
-                        .undo_placement(
-                            pending.subpath,
-                            pending.point,
-                            pending.whole_subpath,
-                            pending.previous_selection,
-                        )
+                    session.construction.undo_placement(
+                        pending.subpath,
+                        pending.point,
+                        pending.whole_subpath,
+                        pending.previous_selection,
+                    )
                 });
                 if empty {
                     // The placement was the session's only content: the
@@ -951,7 +1018,10 @@ impl CanvasPointerStrokes {
                             y: point.y + active_move.y,
                             z: point.z + active_move.z,
                         };
-                        (shift(position), footprint.iter().copied().map(shift).collect())
+                        (
+                            shift(position),
+                            footprint.iter().copied().map(shift).collect(),
+                        )
                     } else {
                         (position, footprint)
                     };
@@ -996,15 +1066,15 @@ impl CanvasPointerStrokes {
                     };
                     session.borrow_mut().begin(
                         DetailerStroke::begin(
-                        hand,
-                        position,
-                        mode,
-                        weight,
-                        detailer_multi_weight_for_hand(ctx, hand),
-                        seed,
-                        seed_glyph,
-                    ),
-                        |stroke| stroke.resolve(fade),
+                            hand,
+                            position,
+                            mode,
+                            weight,
+                            detailer_multi_weight_for_hand(ctx, hand),
+                            seed,
+                            seed_glyph,
+                        ),
+                        |stroke| resolve_detailer_candidate(ctx, fade, stroke),
                     );
                 }
                 "stamp" => {
@@ -1193,16 +1263,9 @@ impl CanvasPointerStrokes {
         self.pivot_flash.as_ref().map(|flash| flash.pivot)
     }
 
-    /// Applies one direct-canvas Detailer sample anchored at the pointer's
-    /// continuous position inside `position`'s cell. The entrypoint owns the
-    /// surface-to-cell-local mapping; this seam owns the selected stroke,
-    /// typeface-local resolve, and eventual document commit. The brush
-    /// footprint anchors at the pointer's continuous subcell position, so a
-    /// footprint that crosses a cell edge authors the overlapping subpixels
-    /// into every adjacent cell it touches — pressed into a corner, a size-2
-    /// brush writes one subpixel in each of the four cells around that
-    /// corner (J 2026-11-09). No snapping: seeding follows the same guards
-    /// as a press, and a cell the footprint only clips keeps its own edit.
+    /// Test/backward-compatible PosZ-view Detailer sampler. Runtime callers
+    /// must use [`Self::paint_detailer_at_cell_local_in_view`] so the stamp
+    /// follows the user's current camera right/up axes.
     pub fn paint_detailer_at_cell_local(
         &mut self,
         ctx: &mut CanvasPointerContext<'_>,
@@ -1210,6 +1273,34 @@ impl CanvasPointerStrokes {
         position: CellPoint,
         cell_local: [f32; 2],
         brush_size: i32,
+    ) {
+        self.paint_detailer_at_cell_local_in_view(
+            ctx,
+            hand,
+            position,
+            cell_local,
+            brush_size,
+            CameraViewOrientation {
+                depth: thaum_renderer_domain::GlobalDirection::South,
+                right: thaum_renderer_domain::GlobalDirection::East,
+                up: thaum_renderer_domain::GlobalDirection::Top,
+            },
+        );
+    }
+
+    /// Applies one direct-canvas Detailer sample in the current view plane.
+    /// The brush's horizontal/vertical subcell axes follow camera `right` and
+    /// screen-down (`-up`), not hard-coded world X/Y. Detailer still authors
+    /// ordinary glyphs, but a large multi-cell stamp now draws in the user's
+    /// perspective at the time of the stroke.
+    pub fn paint_detailer_at_cell_local_in_view(
+        &mut self,
+        ctx: &mut CanvasPointerContext<'_>,
+        hand: PaintHand,
+        position: CellPoint,
+        cell_local: [f32; 2],
+        brush_size: i32,
+        orientation: CameraViewOrientation,
     ) {
         let Some(session) = ctx.detailer_session else {
             return;
@@ -1234,13 +1325,29 @@ impl CanvasPointerStrokes {
             Some(dimensions) => dimensions,
             None => return,
         };
-        let pointer_x = (position.x as f32 + cell_local[0].clamp(0.0, 1.0 - f32::EPSILON))
+        let view_position = project_world_relative_to_view(
+            orientation,
+            WorldPoint::origin(),
+            WorldPoint {
+                x: position.x,
+                y: position.y,
+                z: position.z,
+            },
+        );
+        let pointer_x = (view_position.right as f32
+            + cell_local[0].clamp(0.0, 1.0 - f32::EPSILON))
             * buffer_width as f32;
-        let pointer_y = (position.y as f32 + cell_local[1].clamp(0.0, 1.0 - f32::EPSILON))
+        // Glyph tiles run top-to-bottom, whereas view `up` rises on screen.
+        let pointer_y = (-view_position.up as f32
+            + cell_local[1].clamp(0.0, 1.0 - f32::EPSILON))
             * buffer_height as f32;
         let start_x = DetailerStroke::footprint_start(pointer_x, brush_size);
         let start_y = DetailerStroke::footprint_start(pointer_y, brush_size);
-        let size = brush_size.clamp(1, 5) as i64;
+        // Decompose across every cell the actual round footprint reaches.
+        // This must use the same extensible bound as `paint_footprint`;
+        // clamping here to the legacy 5px range stranded the rest of a large
+        // brush inside the pointer cell as a clipped, arbitrary glyph shape.
+        let size = brush_size.clamp(1, crate::tool_state::MAX_BRUSH_SIZE) as i64;
         let cell_x_min = start_x.div_euclid(buffer_width as i64);
         let cell_x_max = (start_x + size - 1).div_euclid(buffer_width as i64);
         let cell_y_min = start_y.div_euclid(buffer_height as i64);
@@ -1248,10 +1355,19 @@ impl CanvasPointerStrokes {
         let mut samples = Vec::new();
         for cell_y in cell_y_min..=cell_y_max {
             for cell_x in cell_x_min..=cell_x_max {
+                let world = unproject_view_relative_to_world(
+                    orientation,
+                    WorldPoint::origin(),
+                    ViewRelativePoint {
+                        right: cell_x as i32,
+                        up: -(cell_y as i32),
+                        depth: view_position.depth,
+                    },
+                );
                 let cell = CellPoint {
-                    x: cell_x as i32,
-                    y: cell_y as i32,
-                    z: position.z,
+                    x: world.x,
+                    y: world.y,
+                    z: world.z,
                 };
                 if !session.borrow().has_stroke_at(&cell)
                     && !self.seed_detailer_cell(ctx, session, fade, hand, cell)
@@ -1268,7 +1384,7 @@ impl CanvasPointerStrokes {
         session
             .borrow_mut()
             .paint_samples(samples, brush_size, u8::MAX, |stroke| {
-                stroke.resolve(fade)
+                resolve_detailer_candidate(ctx, fade, stroke)
             });
     }
 
@@ -1292,7 +1408,8 @@ impl CanvasPointerStrokes {
         if !target_ok {
             return false;
         }
-        let Some((weight, seed, seed_glyph)) = detailer_seed_for_position(ctx, position, hand, mode)
+        let Some((weight, seed, seed_glyph)) =
+            detailer_seed_for_position(ctx, position, hand, mode)
         else {
             return false;
         };
@@ -1306,7 +1423,7 @@ impl CanvasPointerStrokes {
                 seed,
                 seed_glyph,
             ),
-            |stroke| stroke.resolve(fade),
+            |stroke| resolve_detailer_candidate(ctx, fade, stroke),
         );
         true
     }
@@ -1390,9 +1507,11 @@ impl CanvasPointerStrokes {
                         };
                         let selection = session.construction.selection();
                         if let Some(selection) = selection {
-                            session
-                                .construction
-                                .translate_point(selection.subpath, selection.point, delta);
+                            session.construction.translate_point(
+                                selection.subpath,
+                                selection.point,
+                                delta,
+                            );
                         }
                         session.press = Some(VectorPress::Point { last: position });
                     }
@@ -1411,7 +1530,10 @@ impl CanvasPointerStrokes {
                                 delta,
                             );
                         }
-                        session.press = Some(VectorPress::Handle { end, last: position });
+                        session.press = Some(VectorPress::Handle {
+                            end,
+                            last: position,
+                        });
                     }
                     Some(VectorPress::Create) => {
                         // The drag shapes the just-placed point's handles
@@ -1657,22 +1779,20 @@ impl CanvasPointerStrokes {
             .map(|session| session.borrow_mut().take_pending_commits())
             .unwrap_or_default();
         if !commits.is_empty() {
-            // No-op guard: a resolve that landed back on the cell's own
-            // authored glyph writes nothing visible, so it must not author
-            // (or overwrite) the cell at all.
             let mut changes = Vec::with_capacity(commits.len());
             let committing_hand = commits[0].hand;
             for commit in commits {
-                if ctx
-                    .canvas
-                    .get(&commit.position)
-                    .is_some_and(|cell| cell.graphic == CellGraphic::Glyph(commit.graphic))
-                {
+                // Preserve every authored field the Detailer does not own.
+                // Color changes only when its resolved additive blend carries
+                // a value; an empty cell is still authored from the acting
+                // hand's color and weight.
+                if ctx.canvas.get(&commit.position).is_some_and(|cell| {
+                    cell.graphic == CellGraphic::Glyph(commit.graphic)
+                        && cell.weight_index == commit.weight.as_index() as i64
+                        && commit.color.is_none()
+                }) {
                     continue;
                 }
-                // Graphic-only edit: an authored cell keeps its color,
-                // weight, shaders, and facing exactly; an empty cell is
-                // authored fresh from the committing hand's color and weight.
                 let mut cell = match ctx.canvas.get(&commit.position).cloned() {
                     Some(cell) => cell,
                     None => {
@@ -1692,6 +1812,9 @@ impl CanvasPointerStrokes {
                 // glyph's weight on a cross-weight resolve (J 2026-11-09
                 // multi-weight).
                 cell.weight_index = commit.weight.as_index() as i64;
+                if let Some([red, green, blue]) = commit.color {
+                    cell.color = PaintColor::flat_rgb(red, green, blue);
+                }
                 changes.push((commit.position, Some(cell)));
             }
             if changes.is_empty() {
@@ -1756,7 +1879,7 @@ impl CanvasPointerStrokes {
         // pre-edit cell underneath, so the preview replaces the cell instead
         // of compositing over it (J 2026-11-09: preview must be the same
         // implementation as the final).
-        for (position, glyph, weight) in ctx
+        for (position, glyph, weight, color) in ctx
             .detailer_session
             .map(|session| session.borrow().pending_previews())
             .unwrap_or_default()
@@ -1771,6 +1894,9 @@ impl CanvasPointerStrokes {
                     // A cross-weight resolve commits the winning glyph's
                     // weight; the preview shows exactly that.
                     painted.weight_index = weight.as_index() as i64;
+                    if let Some([red, green, blue]) = color {
+                        painted.color = PaintColor::flat_rgb(red, green, blue);
+                    }
                     painted
                 }
                 None => {
@@ -1854,12 +1980,12 @@ impl CanvasPointerStrokes {
             .into_iter()
             .flatten()
         {
-            groups.extend(build_vector_preview_cell_groups(&session.construction, vivid));
-            let previews = vector_preview_cells(
-                &ctx.tool_state.borrow(),
-                ctx.canvas,
+            groups.extend(build_vector_preview_cell_groups(
                 &session.construction,
-            );
+                vivid,
+            ));
+            let previews =
+                vector_preview_cells(&ctx.tool_state.borrow(), ctx.canvas, &session.construction);
             groups.extend(build_lasso_preview_cell_groups(&previews, vivid));
         }
         groups
@@ -2954,7 +3080,13 @@ mod tests {
             &sweep_in_cell(point(0, 0), &CENTER_SWEEP),
         );
         // The center sweep filled the ring's empty middle: exactly `#`.
-        assert_eq!(detailer.borrow().pending_at(&point(0, 0)).map(|(g, _)| g), Some('#'));
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(0, 0))
+                .map(|(g, _, _)| g),
+            Some('#')
+        );
 
         // The live preview mirrors exactly what release will paint: one
         // pending cell at the authored position, no old/new flash pair.
@@ -2996,6 +3128,205 @@ mod tests {
         assert_eq!(painted.facing, CellFacing::PosZ);
         assert!(!detailer.borrow().is_active());
         assert_eq!(detailer.borrow().pending_at(&point(0, 0)), None);
+    }
+
+    /// J 2026-12-06: additive Detailer color is evaluated from the same
+    /// pending resolve used by both preview and release. A full re-stroke of
+    /// the ring's existing ink goes fully to the hand color.
+    #[test]
+    fn detailer_additive_color_preview_matches_the_committed_color() {
+        let mut session = Session::new();
+        {
+            let tool_state = session.tool_state.get_mut();
+            tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+            tool_state.set_color_for_hand(PaintHand::Left, PaintColor::flat_rgb(200, 150, 100));
+        }
+        apply_brush(
+            &mut session.canvas,
+            point(0, 0),
+            authored_glyph_cell('o', PaintColor::flat_rgb(10, 20, 30)),
+        );
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            canvas_bounds(),
+            flat_view(),
+            0,
+        );
+        // Covers every ring pixel, so the ratio is 1.0 and the color is the
+        // left hand's selected color. It also fills the center, resolving o
+        // to # and putting the live candidate on the preview track.
+        draw_sweep(
+            &mut strokes,
+            &mut session.detailer_ctx(&fade, &detailer),
+            &sweep_in_cell(point(0, 0), &full_sweep()),
+        );
+        assert_eq!(
+            detailer.borrow().pending_at(&point(0, 0)),
+            Some(('#', CellWeight::ZERO, Some([200, 150, 100])))
+        );
+
+        let preview = {
+            let mut ctx = session.ctx();
+            ctx.graphic_fade = Some(&fade);
+            ctx.detailer_session = Some(&detailer);
+            strokes.overlay_cell_groups(
+                &mut ctx,
+                flat_view(),
+                CellColor::Flat([0.5, 1.0, 0.75, 1.0]),
+            )
+        };
+        let preview_cell = preview
+            .iter()
+            .flat_map(|group| group.iter_cells())
+            .next()
+            .expect("the pending Detailer candidate renders a preview");
+        assert_eq!(
+            preview_cell.color,
+            CellColor::Flat([200.0 / 255.0, 150.0 / 255.0, 100.0 / 255.0, 1.0])
+        );
+
+        strokes
+            .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
+        let errors = strokes.finish_pointer_stroke(
+            &mut session.detailer_ctx(&fade, &detailer),
+            flat_view(),
+            0,
+            false,
+        );
+        assert!(errors.is_empty());
+        assert_eq!(
+            session.canvas.get(&point(0, 0)).unwrap().color,
+            PaintColor::flat_rgb(200, 150, 100)
+        );
+    }
+
+    /// J 2026-12-06: the normal Edit → color lock is a real Detailer gate,
+    /// not merely a disabled UI token. It preserves both preview and commit.
+    #[test]
+    fn detailer_color_lock_preserves_the_existing_color_in_preview_and_commit() {
+        let mut session = Session::new();
+        {
+            let tool_state = session.tool_state.get_mut();
+            tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+            tool_state.set_color_for_hand(PaintHand::Left, PaintColor::flat_rgb(200, 150, 100));
+            tool_state.toggle_edit_channel_for_hand(PaintHand::Left, PaintChannel::Color);
+        }
+        apply_brush(
+            &mut session.canvas,
+            point(0, 0),
+            authored_glyph_cell('o', PaintColor::flat_rgb(10, 20, 30)),
+        );
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            canvas_bounds(),
+            flat_view(),
+            0,
+        );
+        draw_sweep(
+            &mut strokes,
+            &mut session.detailer_ctx(&fade, &detailer),
+            &sweep_in_cell(point(0, 0), &full_sweep()),
+        );
+        assert_eq!(
+            detailer.borrow().pending_at(&point(0, 0)),
+            Some(('#', CellWeight::ZERO, None))
+        );
+
+        let preview = {
+            let mut ctx = session.ctx();
+            ctx.graphic_fade = Some(&fade);
+            ctx.detailer_session = Some(&detailer);
+            strokes.overlay_cell_groups(
+                &mut ctx,
+                flat_view(),
+                CellColor::Flat([0.5, 1.0, 0.75, 1.0]),
+            )
+        };
+        let preview_cell = preview
+            .iter()
+            .flat_map(|group| group.iter_cells())
+            .next()
+            .expect("the pending Detailer candidate renders a preview");
+        assert_eq!(
+            preview_cell.color,
+            CellColor::Flat([10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0])
+        );
+
+        strokes
+            .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
+        let errors = strokes.finish_pointer_stroke(
+            &mut session.detailer_ctx(&fade, &detailer),
+            flat_view(),
+            0,
+            false,
+        );
+        assert!(errors.is_empty());
+        assert_eq!(
+            session.canvas.get(&point(0, 0)).unwrap().color,
+            PaintColor::flat_rgb(10, 20, 30)
+        );
+    }
+
+    #[test]
+    fn detailer_color_mode_switches_between_free_and_indexed_blends() {
+        let resolve_preview_color = |indexed: bool| {
+            let mut session = Session::new();
+            {
+                let tool_state = session.tool_state.get_mut();
+                tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+                tool_state.set_color_for_hand(PaintHand::Left, PaintColor::flat_rgb(200, 0, 0));
+                tool_state.set_brush_size_for_hand(PaintHand::Left, 2);
+                tool_state.set_detailer_indexed_color_for_hand(PaintHand::Left, indexed);
+                tool_state.set_file_palette(vec![[0, 0, 0], [40, 0, 0]]);
+            }
+            apply_brush(
+                &mut session.canvas,
+                point(0, 0),
+                authored_glyph_cell('o', PaintColor::flat_rgb(0, 0, 0)),
+            );
+            let fade = ShapeFade::build(&DetailerFadeTiles);
+            let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+            let mut strokes = CanvasPointerStrokes::new();
+            strokes.begin_press(
+                &mut session.detailer_ctx(&fade, &detailer),
+                PaintHand::Left,
+                point(0, 0),
+                canvas_bounds(),
+                flat_view(),
+                0,
+            );
+            // A 2×2 stamp catches three of the ring's twelve ink pixels and
+            // one blank center pixel: 3 / 12 = 0.25, so free mode produces
+            // RGB(50, 0, 0). Indexed mode must snap that same value through
+            // the document palette to RGB(40, 0, 0).
+            strokes.paint_detailer_at_cell_local(
+                &mut session.detailer_ctx(&fade, &detailer),
+                PaintHand::Left,
+                point(0, 0),
+                [0.3, 0.3],
+                2,
+            );
+            let color = detailer
+                .borrow()
+                .pending_at(&point(0, 0))
+                .and_then(|(_, _, color)| color)
+                .expect("the changed additive stroke resolves a color preview");
+            color
+        };
+
+        assert_eq!(resolve_preview_color(false), [50, 0, 0]);
+        assert_eq!(resolve_preview_color(true), [40, 0, 0]);
     }
 
     /// J 2026-11-09: "it shouldnt snap, it should really feel fluid like
@@ -3074,13 +3405,11 @@ mod tests {
         // resolve names that weight for the commit.
         assert_eq!(
             detailer.borrow().pending_at(&point(0, 0)),
-            Some(('#', CellWeight::ONE))
+            Some(('#', CellWeight::ONE, None))
         );
 
-        strokes.finish_detailer_for_hand(
-            &mut session.detailer_ctx(&fade, &detailer),
-            PaintHand::Left,
-        );
+        strokes
+            .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
         let errors = strokes.finish_pointer_stroke(
             &mut session.detailer_ctx(&fade, &detailer),
             flat_view(),
@@ -3133,13 +3462,11 @@ mod tests {
         // Weight ZERO has no full block: the same sweep cannot reach weight
         // ONE's `#` and stays inside weight ZERO's own vocabulary.
         let resolved = detailer.borrow().pending_at(&point(0, 0));
-        assert_eq!(resolved.map(|(g, _)| g), Some('.'));
-        assert_eq!(resolved.map(|(_, w)| w), Some(CellWeight::ZERO));
+        assert_eq!(resolved.map(|(g, _, _)| g), Some('.'));
+        assert_eq!(resolved.map(|(_, w, _)| w), Some(CellWeight::ZERO));
 
-        strokes.finish_detailer_for_hand(
-            &mut session.detailer_ctx(&fade, &detailer),
-            PaintHand::Left,
-        );
+        strokes
+            .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
         let errors = strokes.finish_pointer_stroke(
             &mut session.detailer_ctx(&fade, &detailer),
             flat_view(),
@@ -3207,6 +3534,99 @@ mod tests {
             .is_some());
     }
 
+    #[test]
+    fn a_large_detailer_footprint_seeds_every_cell_it_overlaps() {
+        let mut session = Session::new();
+        session
+            .tool_state
+            .get_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            canvas_bounds(),
+            flat_view(),
+            0,
+        );
+
+        // A 9px circular footprint centered in a 4×4 comparison tile reaches
+        // a 3×3 cell region. This guards the large-size decomposition from
+        // regressing to its former hard-coded 5px range.
+        strokes.paint_detailer_at_cell_local(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            [0.5, 0.5],
+            9,
+        );
+        for y in -1..=1 {
+            for x in -1..=1 {
+                assert!(
+                    detailer.borrow().has_stroke_at(&CellPoint { x, y, z: 0 }),
+                    "large footprint missed ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_detailer_footprint_follows_the_camera_view_plane() {
+        let mut session = Session::new();
+        session
+            .tool_state
+            .get_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+        let side_view = camera_view_orientation_for_camera(CameraSwing::PosX, CameraRoll::Deg0);
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            canvas_bounds(),
+            side_view,
+            0,
+        );
+        strokes.paint_detailer_at_cell_local_in_view(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            [0.5, 0.5],
+            9,
+            side_view,
+        );
+
+        // PosX sees the YZ plane. The same 3×3 view stamp therefore spreads
+        // in world Y/Z, not the old hard-coded X/Y plane.
+        for y in -1..=1 {
+            for x in -1..=1 {
+                let world = unproject_view_relative_to_world(
+                    side_view,
+                    WorldPoint::origin(),
+                    ViewRelativePoint {
+                        right: x,
+                        up: -y,
+                        depth: 0,
+                    },
+                );
+                assert!(detailer.borrow().has_stroke_at(&CellPoint {
+                    x: world.x,
+                    y: world.y,
+                    z: world.z,
+                }));
+            }
+        }
+        assert!(
+            !detailer.borrow().has_stroke_at(&point(-1, -1)),
+            "large side-view stamps must not spread in the old X/Y plane"
+        );
+    }
+
     /// Cell-local samples covering every subpixel of the tests' 4x4 tile:
     /// one sample per buffer pixel.
     fn full_sweep() -> Vec<[f32; 2]> {
@@ -3220,9 +3640,12 @@ mod tests {
     }
 
     fn tile_alpha_sum(fade: &ShapeFade, glyph: char) -> u32 {
-        fade.glyph_tile_at_weight(glyph, thaum_renderer_domain::CellWeight::from_index_clamped(0))
-            .map(|tile| tile.alpha.iter().map(|&a| a as u32).sum())
-            .unwrap_or(0)
+        fade.glyph_tile_at_weight(
+            glyph,
+            thaum_renderer_domain::CellWeight::from_index_clamped(0),
+        )
+        .map(|tile| tile.alpha.iter().map(|&a| a as u32).sum())
+        .unwrap_or(0)
     }
 
     /// J's first acceptance bar: additive Detailer on an EMPTY cell must
@@ -3265,7 +3688,13 @@ mod tests {
             &mut session.detailer_ctx(&fade, &detailer),
             &sweep_in_cell(point(2, 2), &full_sweep()),
         );
-        assert_eq!(detailer.borrow().pending_at(&point(2, 2)).map(|(g, _)| g), Some('#'));
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(2, 2))
+                .map(|(g, _, _)| g),
+            Some('#')
+        );
 
         strokes
             .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
@@ -3327,7 +3756,10 @@ mod tests {
             &sweep_in_cell(point(2, 2), &[[0.05, 0.05]]),
         );
         assert_eq!(
-            detailer.borrow().pending_at(&point(2, 2)).map(|(g, _)| g),
+            detailer
+                .borrow()
+                .pending_at(&point(2, 2))
+                .map(|(g, _, _)| g),
             Some('.'),
             "the sparsest additive mark resolves to the smallest inked glyph, never the blank"
         );
@@ -3477,7 +3909,13 @@ mod tests {
             &mut session.detailer_ctx(&fade, &detailer),
             &sweep_in_cell(point(0, 0), &full_sweep()),
         );
-        assert_eq!(detailer.borrow().pending_at(&point(0, 0)).map(|(g, _)| g), Some(' '));
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(0, 0))
+                .map(|(g, _, _)| g),
+            Some(' ')
+        );
 
         strokes
             .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
@@ -3581,7 +4019,13 @@ mod tests {
             &mut session.detailer_ctx(&fade, &detailer),
             &sweep_in_cell(point(0, 0), &CENTER_SWEEP),
         );
-        assert_eq!(detailer.borrow().pending_at(&point(0, 0)).map(|(g, _)| g), Some('#'));
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(0, 0))
+                .map(|(g, _, _)| g),
+            Some('#')
+        );
 
         // The user's cursor was captured by chrome mid-stroke: the stroke is
         // cancelled and its release becomes a no-op — no document write.
@@ -3670,6 +4114,55 @@ mod tests {
     }
 
     #[test]
+    fn detailer_saturated_full_glyph_retouch_previews_and_commits_color_without_changing_shape() {
+        let mut session = Session::new();
+        {
+            let tool_state = session.tool_state.get_mut();
+            tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+            tool_state.set_color_for_hand(PaintHand::Left, PaintColor::flat_rgb(210, 120, 30));
+        }
+        apply_brush(
+            &mut session.canvas,
+            point(0, 0),
+            authored_glyph_cell('#', PaintColor::flat_rgb(10, 20, 30)),
+        );
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+        let bounds = canvas_bounds();
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            bounds,
+            flat_view(),
+            0,
+        );
+        draw_sweep(
+            &mut strokes,
+            &mut session.detailer_ctx(&fade, &detailer),
+            &sweep_in_cell(point(0, 0), &CENTER_SWEEP),
+        );
+        let preview = detailer.borrow().pending_at(&point(0, 0)).expect("color preview");
+        assert_eq!(preview.0, '#');
+        assert_eq!(preview.2, Some([60, 45, 30]));
+        strokes.finish_detailer_for_hand(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+        );
+        let errors = strokes.finish_pointer_stroke(
+            &mut session.detailer_ctx(&fade, &detailer),
+            flat_view(),
+            0,
+            false,
+        );
+        assert!(errors.is_empty());
+        let painted = session.canvas.get(&point(0, 0)).expect("painted cell");
+        assert_eq!(painted.graphic, CellGraphic::Glyph('#'));
+        assert_eq!(painted.color, PaintColor::flat_rgb(60, 45, 30));
+    }
+
+    #[test]
     fn detailer_erase_sweep_lowers_ink_and_flipping_mode_mid_stroke_does_not_retarget() {
         let mut session = Session::new();
         session
@@ -3711,11 +4204,14 @@ mod tests {
             &mut session.detailer_ctx(&fade, &detailer),
             &sweep_in_cell(point(0, 0), &CENTER_SWEEP),
         );
-        // The stroke stayed additive on the fully-covered seed: the sweep
-        // moved no ink, so the buffer is still at its seed and previews
-        // nothing. The captured-mode property is exercised for real in
-        // phase 2 below, which paints with the flipped mode.
-        assert_eq!(detailer.borrow().pending_at(&point(0, 0)), None);
+        // The stroke stayed additive on the fully-covered seed. Its shape
+        // cannot gain ink, but the re-touched authored coverage still yields
+        // a live color-only candidate; phase 2 below exercises the captured
+        // mode's actual subtractive shape edit.
+        assert_eq!(
+            detailer.borrow().pending_at(&point(0, 0)).map(|(glyph, _, _)| glyph),
+            Some('#')
+        );
 
         strokes
             .cancel_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
@@ -3746,7 +4242,13 @@ mod tests {
             &mut session.detailer_ctx(&fade, &detailer),
             &sweep_in_cell(point(0, 0), &CENTER_SWEEP),
         );
-        assert_eq!(detailer.borrow().pending_at(&point(0, 0)).map(|(g, _)| g), Some('o'));
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(0, 0))
+                .map(|(g, _, _)| g),
+            Some('o')
+        );
         strokes
             .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
         let errors = strokes.finish_pointer_stroke(
@@ -3838,11 +4340,7 @@ mod tests {
         );
     }
 
-    fn vector_drag(
-        strokes: &mut CanvasPointerStrokes,
-        session: &mut Session,
-        position: CellPoint,
-    ) {
+    fn vector_drag(strokes: &mut CanvasPointerStrokes, session: &mut Session, position: CellPoint) {
         strokes.continue_drag(
             &mut session.ctx(),
             PaintHand::Left,
@@ -3873,11 +4371,14 @@ mod tests {
         vector_press(&mut strokes, &mut session, point(3, 0));
         let construction = strokes.vector_construction_for(PaintHand::Left).unwrap();
         assert_eq!(construction.subpaths()[0].points.len(), 2, "continued");
-        assert_eq!(construction.selection().unwrap(), VectorSelection {
-            subpath: 0,
-            point: 1,
-            handle: None,
-        });
+        assert_eq!(
+            construction.selection().unwrap(),
+            VectorSelection {
+                subpath: 0,
+                point: 1,
+                handle: None,
+            }
+        );
         vector_release(&mut strokes, &mut session);
         assert!(strokes.vector_construction_open_for(PaintHand::Left));
     }
@@ -3902,11 +4403,14 @@ mod tests {
             flat_view(),
             CellColor::Flat([1.0, 0.0, 0.0, 1.0]),
         );
-        assert!(groups.iter().any(|group| {
-            group
-                .iter_cells()
-                .any(|cell| cell.position == point(2, 2) && cell.graphic == CellGraphic::Glyph('F'))
-        }), "open vector previews its upcoming implicitly closed interior fill");
+        assert!(
+            groups.iter().any(|group| {
+                group.iter_cells().any(|cell| {
+                    cell.position == point(2, 2) && cell.graphic == CellGraphic::Glyph('F')
+                })
+            }),
+            "open vector previews its upcoming implicitly closed interior fill"
+        );
     }
 
     #[test]
@@ -3925,25 +4429,22 @@ mod tests {
         // closes (the close precondition fires inside the press dispatch).
         vector_press(&mut strokes, &mut session, point(0, 0));
         vector_release(&mut strokes, &mut session);
-        assert!(session.canvas.get(&point(2, 0)).is_none(), "release never commits");
+        assert!(
+            session.canvas.get(&point(2, 0)).is_none(),
+            "release never commits"
+        );
 
         // The explicit commit paints the whole session as one action and
         // clears it.
-        let errors = strokes.commit_vector_construction_for_hand(
-            &mut session.ctx(),
-            PaintHand::Left,
-            0,
-        );
+        let errors =
+            strokes.commit_vector_construction_for_hand(&mut session.ctx(), PaintHand::Left, 0);
         assert!(errors.is_empty());
         assert!(!strokes.vector_construction_open_for(PaintHand::Left));
         assert!(session.canvas.get(&point(0, 0)).is_some(), "committed");
         assert!(session.canvas.get(&point(4, 0)).is_some());
         // A second commit is a no-op (the session is gone).
-        let errors = strokes.commit_vector_construction_for_hand(
-            &mut session.ctx(),
-            PaintHand::Left,
-            0,
-        );
+        let errors =
+            strokes.commit_vector_construction_for_hand(&mut session.ctx(), PaintHand::Left, 0);
         assert!(errors.is_empty());
     }
 
@@ -3971,7 +4472,11 @@ mod tests {
         {
             let construction = strokes.vector_construction_for(PaintHand::Left).unwrap();
             assert_eq!(construction.subpaths().len(), 2, "independent subpath");
-            assert_eq!(construction.subpaths()[0].points.len(), 2, "placement undone");
+            assert_eq!(
+                construction.subpaths()[0].points.len(),
+                2,
+                "placement undone"
+            );
             assert_eq!(construction.subpaths()[1].points.len(), 1);
             assert_eq!(construction.selection().unwrap().subpath, 1);
         }
@@ -4026,7 +4531,13 @@ mod tests {
         vector_press(&mut strokes, &mut session, point(0, 0));
         vector_release(&mut strokes, &mut session);
         assert!(strokes.vector_delete_selected_point(PaintHand::Left));
-        assert!(!strokes.vector_construction_open_for(PaintHand::Left), "cancelled");
-        assert!(session.canvas.get(&point(0, 0)).is_none(), "nothing committed");
+        assert!(
+            !strokes.vector_construction_open_for(PaintHand::Left),
+            "cancelled"
+        );
+        assert!(
+            session.canvas.get(&point(0, 0)).is_none(),
+            "nothing committed"
+        );
     }
 }

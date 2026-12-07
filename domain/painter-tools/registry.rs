@@ -50,7 +50,7 @@ pub const ALL_TOOLS: &[ToolDescriptor] = &[
         id: "lasso",
         label: "Lasso",
         icon: 'Q',
-        description: "select cells by drawing around them",
+        description: "paints the enclosed region and its outline with the stroke/fill hand sources, or selects it",
         // stroke/fill (J 2026-11-09): the shared per-hand authoring-source
         // pair rides the lasso alongside its depth toggle; brush_size is the
         // shared stroke-width row vector also reads (J 2026-11-10).
@@ -94,8 +94,14 @@ pub const ALL_TOOLS: &[ToolDescriptor] = &[
         // brush footprint down into the subcell buffer, so a bigger size
         // authors a thicker subpixel line and directional buildup lands in
         // one pass instead of many. multi_weight (J 2026-11-09): cross-weight
-        // resolve gated by the hand's weight channel lock.
-        property_row_ids: &["detailer_mode", "multi_weight", "brush_size"],
+        // resolve gated by the hand's weight channel lock. indexed color (J
+        // 2026-12-06): per-hand free versus file-palette-snapped color blend.
+        property_row_ids: &[
+            "detailer_mode",
+            "multi_weight",
+            "detailer_indexed_color",
+            "brush_size",
+        ],
         select_action: None,
         hotkey: None,
     },
@@ -103,7 +109,7 @@ pub const ALL_TOOLS: &[ToolDescriptor] = &[
         id: "vector",
         label: "Vector",
         icon: '/',
-        description: "draw cell shapes from points and handles",
+        description: "draws shapes from points and handles, painting the fill and stroke with hand sources",
         property_row_ids: &["stroke", "fill", "brush_size"],
         select_action: Some("painter_select_vector"),
         hotkey: Some("H"),
@@ -183,11 +189,11 @@ mod tests {
 
     use crate::painter_tools::brush::BrushTool;
     use crate::painter_tools::detailer::DetailerTool;
-    use crate::painter_tools::vector::VectorTool;
     use crate::painter_tools::fill::FillTool;
     use crate::painter_tools::lasso::LassoTool;
     use crate::painter_tools::move_tool::MoveTool;
     use crate::painter_tools::picker::PickerTool;
     use crate::painter_tools::stamp::StampTool;
     use crate::painter_tools::text::TextTool;
+    use crate::painter_tools::vector::VectorTool;
 }

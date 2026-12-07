@@ -6,7 +6,7 @@ Own live tool settings and active authoring-hand state for the painter session.
 ## owns
 - active tool selections
 - left/right hand brush state, including the clear character (`' '`) that makes any standard paint tool clear cells
-- per-hand color, glyph, weight, brush-size, fill-connectivity (adjacent/diagonal/all), and fill-through-depth source-of-truth state
+- per-hand color, glyph, weight, fill-connectivity (adjacent/diagonal/all), and fill-through-depth source-of-truth state; each tool remembers its own shared brush size per hand, with a bounded programmatic range rather than Detailer's former 5px ceiling
 - the hand's 3d toggle as the shared depth property: with `fill_3d` on, fill's flood reaches through the camera's depth axis over the canvas's content span, and lasso repeats its enclosed region on every depth layer of that span; with it off both stay plane-bounded. Connectivity (adjacent/diagonal/all) governs the flood in every depth mode
 - the live file palette in session state: loaded from the open document, edited through the palette module seam (`set_file_palette` / `add_file_palette_color` / `remove_file_palette_color` / `file_palette()`), and written back on save; hand colors stay raw RGB and palette edits never rewrite painted cells; the palette never empties — the last remaining color is refused
 - the rule that hand color can be either direct RGB or a material-backed choice
@@ -16,7 +16,7 @@ Own live tool settings and active authoring-hand state for the painter session.
 - picker session behavior: click-only cell sampling into a hand's graphic/color/weight, gated by the picking hand's Select row (the same gfx/color/weight mask the fill uses for flood walls), with per-hand `pick_opposite_hand` routing a sample to the opposite hand and `picker_detail` selecting the active layer or the resolved visible-layer composite. Size-N footprints fold through the raster interpolation seam (`blend_cell_run`); a footprint straddling clear fades the folded pick toward the dot `.` clear-transition glyph by the footprint's clear fraction — the same one-sided fade curve raster interpolation uses (J 2026-09-12)
 - the `PaintTool` enum and per-tool session behavior match arms (edit/select semantics) — the thin enum <-> registry bridge and the property manifest delegation now read from `domain/painter-tools/`
 - lasso session behavior: in-progress bound accumulation (`lasso_stroke`), release-time enclosed-region fill through the channel mask, and release-time selection-surface application
-- detailer session behavior: the in-progress typeface-derived subcell buffer, pending nearest-glyph (and weight) preview, and one release request carrying the resolved glyph plus weight (`detailer_stroke`); continuous canvas-pointer mapping and document writes stay outside this boundary
+- detailer session behavior: the in-progress typeface-derived subcell buffer, existing-ink coverage ratio, round extensible footprint, pending nearest-glyph/weight/color preview, and one release request carrying the resolved glyph, weight, and optional additive color (including saturated color-only re-touches) (`detailer_stroke`); its multi-cell footprint follows the captured user view plane (`right` and screen-down) while cells remain ordinary glyphs; continuous canvas-pointer mapping and document writes stay outside this boundary
 - text-entry and paste option state that belongs to the live session
 
 ## does not own
@@ -67,7 +67,7 @@ Own live tool settings and active authoring-hand state for the painter session.
   - validates lasso stroke accumulation
 - inline `#[cfg(test)]` in `detailer_stroke.rs`
   - light
-  - validates detail stroke alpha accumulation, nearest-glyph resolution (weight-scoped and cross-weight), shared pending preview, and exactly-one release request
+  - validates detail stroke alpha accumulation, existing-ink coverage ratios, nearest-glyph resolution (weight-scoped and cross-weight), shared pending preview, and exactly-one release request
 
 ## data
 - none

@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thaum_renderer_domain::{
-    CellGraphic, CommandBar, ControlsProfile, PersistedCommandBarState,
+    CellGraphic, CommandBar, ControlsProfile, LayerVisualizerMode, PersistedCommandBarState,
     PersistedRendererUiSessionState, SpriteGraphic,
 };
 
 use crate::{
-    fill::FillConnectivity, tool_presets::ToolPreset, tool_state::ChannelMask,
+    fill::FillConnectivity, tool_presets::ToolPreset, tool_state::ChannelMask, DetailerMode,
     DrawingSpaceWheelMode, HandState, PaintColor, PaintColorSlot, PaintHand, PaintTarget,
     PaintTool, SelectionMode, ToolState,
 };
@@ -71,7 +73,13 @@ pub struct PersistedHandState {
     pub graphic: PersistedGraphic,
     pub color: PersistedPaintColor,
     pub weight_index: i64,
+    /// Current equipped tool's size, retained for snapshots from before
+    /// per-tool sizes and as a backwards-compatible selected-tool value.
     pub brush_size: i32,
+    /// Per-tool sizes keyed by stable `PaintTool::id()`. Unknown tool ids
+    /// are ignored when restoring so future snapshots stay compatible.
+    #[serde(default)]
+    pub brush_sizes: BTreeMap<String, i32>,
     #[serde(default)]
     pub fill_connectivity: String,
     #[serde(default)]
@@ -80,6 +88,18 @@ pub struct PersistedHandState {
     pub pick_opposite_hand: bool,
     #[serde(default)]
     pub picker_detail: bool,
+    /// Detailer's add/erase direction. An absent legacy value restores the
+    /// additive default.
+    #[serde(default)]
+    pub detailer_mode: String,
+    /// Detailer's cross-weight resolution is the default. A custom default
+    /// preserves that behavior for snapshots saved before this field.
+    #[serde(default = "default_detailer_multi_weight")]
+    pub detailer_multi_weight: bool,
+    /// Detailer color-blend toggle (J 2026-12-06): nearest-indexed-color
+    /// snap when true, raw ratio-blended color when false.
+    #[serde(default)]
+    pub detailer_indexed_color: bool,
     /// The shared stroke/fill authoring-source pair (lasso + vector): which
     /// hand's live content each channel authors from. JSON values: "left"/
     /// "right" name the source hand, "none" skips the channel entirely, and
@@ -147,6 +167,24 @@ fn default_render_scale_percent() -> u8 {
     100
 }
 
+fn default_detailer_multi_weight() -> bool {
+    true
+}
+
+fn detailer_mode_id(mode: DetailerMode) -> &'static str {
+    match mode {
+        DetailerMode::Additive => "add",
+        DetailerMode::Subtractive => "erase",
+    }
+}
+
+fn detailer_mode_from_id(id: &str) -> DetailerMode {
+    match id {
+        "erase" => DetailerMode::Subtractive,
+        _ => DetailerMode::Additive,
+    }
+}
+
 impl PersistedPainterUiState {
     pub fn from_runtime(
         drawing_space_wheel_mode: DrawingSpaceWheelMode,
@@ -209,8 +247,16 @@ impl PersistedToolState {
         if let Some(tool) = tool_from_name(&self.right_tool) {
             tool_state.right_tool = tool;
         }
-        self.left_hand.apply_to_runtime(&mut tool_state.left_hand, PaintHand::Left);
-        self.right_hand.apply_to_runtime(&mut tool_state.right_hand, PaintHand::Right);
+        self.left_hand.apply_to_runtime(
+            &mut tool_state.left_hand,
+            PaintHand::Left,
+            tool_state.left_tool,
+        );
+        self.right_hand.apply_to_runtime(
+            &mut tool_state.right_hand,
+            PaintHand::Right,
+            tool_state.right_tool,
+        );
     }
 }
 
@@ -221,10 +267,14 @@ impl PersistedHandState {
             color: PersistedPaintColor::from_runtime(&hand.color),
             weight_index: hand.weight_index,
             brush_size: hand.brush_size,
+            brush_sizes: hand.brush_sizes.clone(),
             fill_connectivity: hand.fill_connectivity.id().to_string(),
             fill_3d: hand.fill_3d,
             pick_opposite_hand: hand.pick_opposite_hand,
             picker_detail: hand.picker_detail,
+            detailer_mode: detailer_mode_id(hand.detailer_mode).to_string(),
+            detailer_multi_weight: hand.detailer_multi_weight,
+            detailer_indexed_color: hand.detailer_indexed_color,
             stroke_source: Some(hand_source_json(hand.stroke_source, own).to_string()),
             fill_source: Some(hand_source_json(hand.fill_source, own).to_string()),
             edit_channels: PersistedChannelMask::from_mask(hand.edit_channels),
@@ -233,16 +283,43 @@ impl PersistedHandState {
         }
     }
 
-    pub fn apply_to_runtime(&self, hand: &mut HandState, own: PaintHand) {
+    pub fn apply_to_runtime(&self, hand: &mut HandState, own: PaintHand, equipped_tool: PaintTool) {
         hand.graphic = self.graphic.to_runtime();
         hand.color = self.color.to_runtime();
         hand.weight_index = self.weight_index.clamp(0, 3);
-        hand.brush_size = self.brush_size.clamp(1, 5);
+        hand.brush_sizes = self
+            .brush_sizes
+            .iter()
+            .filter(|(id, _)| PaintTool::from_id(id).is_some())
+            .map(|(id, size)| {
+                (
+                    id.clone(),
+                    (*size).clamp(1, crate::tool_state::MAX_BRUSH_SIZE),
+                )
+            })
+            .collect();
+        // A pre-per-tool snapshot had one shared size. Seed every known tool
+        // with it once, preserving its old behavior before future edits split
+        // the values independently.
+        if hand.brush_sizes.is_empty() {
+            for tool in PaintTool::all() {
+                hand.brush_sizes.insert(
+                    tool.id().to_string(),
+                    self.brush_size.clamp(1, crate::tool_state::MAX_BRUSH_SIZE),
+                );
+            }
+        }
+        hand.brush_size = self.brush_size.clamp(1, crate::tool_state::MAX_BRUSH_SIZE);
+        hand.brush_sizes
+            .insert(equipped_tool.id().to_string(), hand.brush_size);
         hand.fill_connectivity =
             FillConnectivity::from_id(&self.fill_connectivity).unwrap_or_default();
         hand.fill_3d = self.fill_3d;
         hand.pick_opposite_hand = self.pick_opposite_hand;
         hand.picker_detail = self.picker_detail;
+        hand.detailer_mode = detailer_mode_from_id(&self.detailer_mode);
+        hand.detailer_multi_weight = self.detailer_multi_weight;
+        hand.detailer_indexed_color = self.detailer_indexed_color;
         hand.stroke_source = hand_source_runtime(self.stroke_source.as_deref(), own);
         hand.fill_source = hand_source_runtime(self.fill_source.as_deref(), own);
         hand.edit_channels = self.edit_channels.to_mask();
@@ -524,15 +601,16 @@ pub fn painter_default_camera() -> Camera {
     camera.zoom = 0.152_587_89;
     camera.hud_pan_offset = CellPoint { x: 7, y: -7, z: 0 };
     camera.perspective = PerspectiveProfile {
-        scale_strength: 0.1,
-        position_strength: 0.5,
+        scale_strength: 0.0,
+        position_strength: 0.0,
         near_floor_fraction: 0.0,
     };
     camera.parallax = ParallaxProfile {
-        enabled: true,
-        strength: 0.44,
+        enabled: false,
+        strength: 0.0,
         offset: [0.0, 0.0],
     };
+    camera.layer_visualizer.mode = LayerVisualizerMode::On;
     camera
 }
 
@@ -652,12 +730,86 @@ mod tests {
             "cross-hand source survives"
         );
         assert_eq!(
-            runtime.left_hand.fill_source,
-            None,
+            runtime.left_hand.fill_source, None,
             "explicit skip survives"
         );
         assert_eq!(runtime.right_hand.stroke_source, None);
         assert_eq!(runtime.right_hand.fill_source, Some(PaintHand::Left));
+    }
+
+    #[test]
+    fn detailer_modes_survive_session_state_and_legacy_defaults_stay_compatible() {
+        let mut tool_state = ToolState::default();
+        tool_state.set_detailer_mode_for_hand(PaintHand::Left, DetailerMode::Subtractive);
+        tool_state.set_detailer_multi_weight_for_hand(PaintHand::Left, false);
+        tool_state.set_detailer_indexed_color_for_hand(PaintHand::Left, true);
+        let persisted = PersistedToolState::from_runtime(&tool_state);
+        let text = serde_json::to_string(&persisted).expect("serialize");
+        let restored: PersistedToolState = serde_json::from_str(&text).expect("deserialize");
+        let mut runtime = ToolState::default();
+        restored.apply_to_runtime(&mut runtime);
+        assert_eq!(runtime.left_hand.detailer_mode, DetailerMode::Subtractive);
+        assert!(!runtime.left_hand.detailer_multi_weight);
+        assert!(runtime.left_hand.detailer_indexed_color);
+        assert!(runtime.right_hand.detailer_multi_weight);
+        assert!(!runtime.right_hand.detailer_indexed_color);
+
+        let mut legacy = serde_json::to_value(&persisted).expect("serialize legacy fixture");
+        let hand = legacy
+            .get_mut("left_hand")
+            .and_then(|hand| hand.as_object_mut())
+            .expect("left hand object");
+        hand.remove("detailer_mode");
+        hand.remove("detailer_indexed_color");
+        hand.remove("detailer_multi_weight");
+        let restored: PersistedToolState = serde_json::from_value(legacy).expect("deserialize");
+        let mut runtime = ToolState::default();
+        restored.apply_to_runtime(&mut runtime);
+        assert_eq!(runtime.left_hand.detailer_mode, DetailerMode::Additive);
+        assert!(runtime.left_hand.detailer_multi_weight);
+        assert!(
+            !runtime.left_hand.detailer_indexed_color,
+            "snapshots from before this property retain free blend mode"
+        );
+    }
+
+    #[test]
+    fn painter_default_camera_uses_the_release_flat_view_and_layer_visualizer() {
+        let camera = painter_default_camera();
+        assert_eq!(camera.perspective.scale_strength, 0.0);
+        assert_eq!(camera.perspective.position_strength, 0.0);
+        assert_eq!(camera.perspective.near_floor_fraction, 0.0);
+        assert!(!camera.parallax.enabled);
+        assert_eq!(camera.parallax.strength, 0.0);
+        assert_eq!(camera.layer_visualizer.mode, LayerVisualizerMode::On);
+    }
+
+    #[test]
+    fn per_tool_brush_sizes_survive_session_state_and_legacy_shared_sizes_expand() {
+        let mut tool_state = ToolState::default();
+        tool_state.set_brush_size_for_hand(PaintHand::Left, 4);
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        tool_state.set_brush_size_for_hand(PaintHand::Left, 45);
+        let persisted = PersistedToolState::from_runtime(&tool_state);
+        let text = serde_json::to_string(&persisted).expect("serialize");
+        let restored: PersistedToolState = serde_json::from_str(&text).expect("deserialize");
+        let mut runtime = ToolState::default();
+        restored.apply_to_runtime(&mut runtime);
+        assert_eq!(runtime.brush_size_for_hand(PaintHand::Left), 45);
+        runtime.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
+        assert_eq!(runtime.brush_size_for_hand(PaintHand::Left), 4);
+
+        let mut legacy = serde_json::to_value(&persisted).expect("serialize legacy fixture");
+        legacy
+            .get_mut("left_hand")
+            .and_then(|hand| hand.as_object_mut())
+            .expect("left hand object")
+            .remove("brush_sizes");
+        let restored: PersistedToolState = serde_json::from_value(legacy).expect("deserialize");
+        let mut runtime = ToolState::default();
+        restored.apply_to_runtime(&mut runtime);
+        runtime.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
+        assert_eq!(runtime.brush_size_for_hand(PaintHand::Left), 45);
     }
 
     #[test]

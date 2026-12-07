@@ -94,7 +94,7 @@ pub const HAND_FIELDS: &[HandFieldDescriptor] = &[
         get: |hand| serde_json::to_value(hand.brush_size).unwrap_or(Value::Null),
         set: |hand, value| {
             if let Some(size) = value.as_i64() {
-                hand.brush_size = (size as i32).clamp(1, 5);
+                hand.brush_size = (size as i32).clamp(1, crate::tool_state::MAX_BRUSH_SIZE);
             }
         },
     },
@@ -157,6 +157,39 @@ pub const HAND_FIELDS: &[HandFieldDescriptor] = &[
         set: |hand, value| {
             if let Some(detail) = value.as_bool() {
                 hand.picker_detail = detail;
+            }
+        },
+    },
+    HandFieldDescriptor {
+        key: "detailer_mode",
+        label: "detailer mode",
+        get: |hand| serde_json::to_value(&hand.detailer_mode).unwrap_or(Value::Null),
+        set: |hand, value| {
+            if let Some(mode) = value.as_str() {
+                hand.detailer_mode = match mode {
+                    "add" | "erase" => mode.to_string(),
+                    _ => return,
+                };
+            }
+        },
+    },
+    HandFieldDescriptor {
+        key: "detailer_multi_weight",
+        label: "detailer multi weight",
+        get: |hand| serde_json::to_value(hand.detailer_multi_weight).unwrap_or(Value::Null),
+        set: |hand, value| {
+            if let Some(multi_weight) = value.as_bool() {
+                hand.detailer_multi_weight = multi_weight;
+            }
+        },
+    },
+    HandFieldDescriptor {
+        key: "detailer_indexed_color",
+        label: "detailer indexed color",
+        get: |hand| serde_json::to_value(hand.detailer_indexed_color).unwrap_or(Value::Null),
+        set: |hand, value| {
+            if let Some(indexed) = value.as_bool() {
+                hand.detailer_indexed_color = indexed;
             }
         },
     },
@@ -254,7 +287,7 @@ impl ToolPresetHand {
                 (field.set)(&mut scratch, value);
             }
         }
-        scratch.apply_to_runtime(&mut updated, hand);
+        scratch.apply_to_runtime(&mut updated, hand, tool_state.tool_for_hand(hand));
         match hand {
             PaintHand::Left => tool_state.left_hand = updated,
             PaintHand::Right => tool_state.right_hand = updated,
@@ -306,19 +339,23 @@ impl ToolPreset {
     }
 }
 
-/// The starter presets shipped as presets 1-2 so the module is useful before
-/// anything is saved (J 2026-09-24: "yes give it a try since you are making
-/// the format anyway"). They are J's two real painting modes:
+/// The starter presets ship so the module is useful before anything is saved
+/// (J 2026-09-24: "yes give it a try since you are making the format anyway").
 ///
 /// 1. "select + move" — left lasso, right move.
 /// 2. "paint + pick" — left brush, right picker with select-opposite.
+/// 3. "ez draw" — left Detailer add, right Detailer erase.
 ///
-/// The brush halves carry the tool only — no color/graphic/weight override
-/// (J: the brush in those setups should not stomp the hand's current
-/// appearance).
+/// These presets carry only their declared mode property — never a hand's
+/// current size, color, glyph, or weight — so applying one changes the tool
+/// workflow without disturbing the drawing material.
 pub fn starter_presets() -> Vec<ToolPreset> {
     let mut pick_opposite = BTreeMap::new();
     pick_opposite.insert("pick_opposite_hand".to_string(), serde_json::json!(true));
+    let mut detailer_add = BTreeMap::new();
+    detailer_add.insert("detailer_mode".to_string(), serde_json::json!("add"));
+    let mut detailer_erase = BTreeMap::new();
+    detailer_erase.insert("detailer_mode".to_string(), serde_json::json!("erase"));
     vec![
         ToolPreset {
             name: "select + move".to_string(),
@@ -331,6 +368,17 @@ pub fn starter_presets() -> Vec<ToolPreset> {
             right: ToolPresetHand {
                 tool: PaintTool::Picker.id().to_string(),
                 fields: pick_opposite,
+            },
+        },
+        ToolPreset {
+            name: "ez draw".to_string(),
+            left: ToolPresetHand {
+                tool: PaintTool::Detailer.id().to_string(),
+                fields: detailer_add,
+            },
+            right: ToolPresetHand {
+                tool: PaintTool::Detailer.id().to_string(),
+                fields: detailer_erase,
             },
         },
     ]
@@ -379,7 +427,8 @@ mod tests {
         hand.weight_index = 3;
         hand.brush_size = 4;
         hand.target = PaintTarget::Selection;
-        let captured = ToolPresetHand::capture(PaintTool::Brush, &hand, PaintHand::Left, &keys(true));
+        let captured =
+            ToolPresetHand::capture(PaintTool::Brush, &hand, PaintHand::Left, &keys(true));
         assert_eq!(captured.tool, "brush");
         assert_eq!(captured.fields.len(), HAND_FIELDS.len());
     }
@@ -389,7 +438,8 @@ mod tests {
         let mut hand = HandState::default();
         hand.weight_index = 1;
         hand.brush_size = 4;
-        let captured = ToolPresetHand::capture(PaintTool::Fill, &hand, PaintHand::Left, &keys(false));
+        let captured =
+            ToolPresetHand::capture(PaintTool::Fill, &hand, PaintHand::Left, &keys(false));
         assert_eq!(captured.tool, "fill");
         assert_eq!(captured.fields.keys().collect::<Vec<_>>(), ["brush_size"]);
         assert_eq!(captured.fields["brush_size"], serde_json::json!(4));
@@ -403,7 +453,8 @@ mod tests {
         // The left hand starts at glyph '#' weight 2 (defaults); the preset
         // captures only the brush size, so applying it must not stomp the
         // hand's appearance.
-        let captured = ToolPresetHand::capture(PaintTool::Fill, &hand, PaintHand::Left, &keys(false));
+        let captured =
+            ToolPresetHand::capture(PaintTool::Fill, &hand, PaintHand::Left, &keys(false));
         captured.apply_to_runtime(&mut tool_state, PaintHand::Left);
         let left = tool_state.hand_state(PaintHand::Left);
         assert_eq!(left.graphic, CellGraphic::Glyph('#'));
@@ -486,9 +537,9 @@ mod tests {
     }
 
     #[test]
-    fn starter_presets_match_the_two_declared_modes() {
+    fn starter_presets_match_the_declared_modes() {
         let starters = starter_presets();
-        assert_eq!(starters.len(), 2);
+        assert_eq!(starters.len(), 3);
         // Mode 1: left lasso, right move.
         assert_eq!(starters[0].left.tool, "lasso");
         assert_eq!(starters[0].right.tool, "move");
@@ -501,6 +552,18 @@ mod tests {
         assert_eq!(
             starters[1].right.fields["pick_opposite_hand"],
             serde_json::json!(true)
+        );
+        // Mode 3: both Detailer, with only the add/erase direction captured.
+        assert_eq!(starters[2].name, "ez draw");
+        assert_eq!(starters[2].left.tool, "detailer");
+        assert_eq!(starters[2].right.tool, "detailer");
+        assert_eq!(
+            starters[2].left.fields,
+            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("add"),)])
+        );
+        assert_eq!(
+            starters[2].right.fields,
+            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("erase"),)])
         );
     }
 
@@ -515,7 +578,11 @@ mod tests {
             preset_for_number_slot(&starters, 2).map(|p| p.name.as_str()),
             Some("paint + pick")
         );
-        assert!(preset_for_number_slot(&starters, 3).is_none());
+        assert_eq!(
+            preset_for_number_slot(&starters, 3).map(|p| p.name.as_str()),
+            Some("ez draw")
+        );
+        assert!(preset_for_number_slot(&starters, 4).is_none());
         assert!(preset_for_number_slot(&starters, 0).is_none());
         assert!(preset_for_number_slot(&starters, 10).is_none());
     }
@@ -534,5 +601,40 @@ mod tests {
         assert_eq!(left.graphic, CellGraphic::Glyph('#'));
         assert_eq!(left.color, crate::paint_color::PaintColor::default());
         assert_eq!(left.weight_index, 2);
+    }
+
+    #[test]
+    fn ez_draw_applies_detailer_modes_without_overriding_appearance_or_size() {
+        let starters = starter_presets();
+        let mut tool_state = ToolState::default();
+        tool_state.left_hand.graphic = CellGraphic::Glyph('L');
+        tool_state.right_hand.graphic = CellGraphic::Glyph('R');
+        tool_state.left_hand.weight_index = 1;
+        tool_state.right_hand.weight_index = 3;
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        tool_state.set_tool_for_hand(PaintHand::Right, PaintTool::Detailer);
+        tool_state.set_brush_size_for_hand(PaintHand::Left, 7);
+        tool_state.set_brush_size_for_hand(PaintHand::Right, 9);
+        tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
+        tool_state.set_tool_for_hand(PaintHand::Right, PaintTool::Brush);
+
+        starters[2].apply_to_runtime(&mut tool_state);
+
+        assert_eq!(tool_state.left_tool, PaintTool::Detailer);
+        assert_eq!(tool_state.right_tool, PaintTool::Detailer);
+        assert_eq!(
+            tool_state.left_hand.detailer_mode,
+            crate::DetailerMode::Additive
+        );
+        assert_eq!(
+            tool_state.right_hand.detailer_mode,
+            crate::DetailerMode::Subtractive
+        );
+        assert_eq!(tool_state.left_hand.graphic, CellGraphic::Glyph('L'));
+        assert_eq!(tool_state.right_hand.graphic, CellGraphic::Glyph('R'));
+        assert_eq!(tool_state.left_hand.weight_index, 1);
+        assert_eq!(tool_state.right_hand.weight_index, 3);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 7);
+        assert_eq!(tool_state.brush_size_for_hand(PaintHand::Right), 9);
     }
 }

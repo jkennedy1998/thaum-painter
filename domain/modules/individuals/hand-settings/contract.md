@@ -42,7 +42,7 @@ Own painter's compact hand-settings panel: the left/right paint-state editor for
 ## tests
 - inline `#[cfg(test)]` in `hand_settings_module.rs`
   - light
-  - validates weight, select/edit masks, target, selection mode, brush/fill property toggles (fill connectivity adj/diag/all + the fill 3d depth toggle), plus tool-row hiding driven by the equipped tools (the fill match row was removed 2026-09-10 — the Select row is fill's comparison truth)
+  - validates weight, select/edit masks, target, selection mode, brush/fill property toggles (fill connectivity adj/diag/all + the fill 3d depth toggle), Detailer's per-hand free/indexed color mode, plus tool-row hiding driven by the equipped tools (the fill match row was removed 2026-09-10 — the Select row is fill's comparison truth)
   - validates wheel behavior: over a number field it nudges that value by one; anywhere else it scrolls the row list so cropped tool rows stay reachable
   - validates the vertical scrollbar: bar cells on overflow, thumb drag walking the property rows to both edges
 
@@ -55,5 +55,6 @@ Own painter's compact hand-settings panel: the left/right paint-state editor for
 - Select and Edit rows carry whole-row tooltip copy from J (2026-09-10): Select = "lock a graphic, color, or weight channel per hand for selection oriented tool use. like fill sensing adjacent tiles"; Edit = "lock or unlock a graphic, color, or weight channel per hand for placement oriented tool use. like fill placing down the actual content".
 - source-of-truth from J: left and right should each keep their own color/weight selection, with useful masking for deeper illustration work; channel locks were bloat and have been removed from the panel.
 - source-of-truth from J: the panel hosts the never-changing standard property block on top and tool properties that change below; rows unused by both equipped tools stay hidden so the module feels thin while tools accumulate shared properties.
-- tool-property matrix columns enable per hand by what THAT hand's equipped tool declares (J 2026-09-12): the picker declares `brush_size` because it samples through the hand's brush-tip footprint, so its size tokens stay clickable while the picker is up — the old hard-gate to the Brush tool rendered the picker's size tokens dead, so size could only be preset before switching tools.
+- tool-property matrix columns enable per hand by what THAT hand's equipped tool declares (J 2026-09-12): the picker declares `brush_size` because it samples through the hand's brush-tip footprint, so its size tokens stay clickable while the picker is up — the old hard-gate to the Brush tool rendered the picker’s size tokens dead, so size could only be preset before switching tools.
+- Size retains its 1–5 fast picks and adds `-`/`+` nudges on the same compact row; each hand writes only its equipped tool's remembered size, including Detailer's large round tips.
 - this panel intentionally stays compact and state-bound; it is not a second toolbox.

@@ -19,7 +19,12 @@ mod tests {
         assert_eq!(descriptor.id, "detailer");
         assert_eq!(
             descriptor.property_row_ids,
-            &["detailer_mode", "multi_weight", "brush_size"]
+            &[
+                "detailer_mode",
+                "multi_weight",
+                "detailer_indexed_color",
+                "brush_size",
+            ]
         );
     }
 }

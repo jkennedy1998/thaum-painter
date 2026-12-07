@@ -11,7 +11,9 @@ use thaum_renderer_domain::{
 use crate::{
     fill::FillConnectivity,
     selection_state::{PainterSelection, SelectionMode},
-    tool_state::{DetailerMode, HandState, PaintChannel, PaintHand, PaintTarget, PaintTool, ToolState},
+    tool_state::{
+        DetailerMode, HandState, PaintChannel, PaintHand, PaintTarget, PaintTool, ToolState,
+    },
 };
 
 /// Rows reserved at the top of the content area for the two 3x3 hand
@@ -149,14 +151,20 @@ impl HandSettingsModule {
         }
 
         let mut brush_size_columns = Vec::new();
+        // Keep the familiar fast picks, then expose two lean unbounded nudges
+        // on this same row. ToolState remembers the chosen size per tool and
+        // Detailer accepts large programmatic values too, so no Detailer-only
+        // UI or 1..=5 ceiling leaks into the shared size affordance.
         for size in 1..=5 {
             let mut column = PropertyMatrixColumn::new(size.to_string(), size.to_string());
             column.left_value = left.brush_size == size;
             column.right_value = right.brush_size == size;
-            // Live per hand: any tool that declares the size row keeps its
-            // side's tokens clickable — the picker samples through the hand's
-            // brush-tip footprint, so its size tokens must not bar out when
-            // the picker is equipped (J 2026-09-12).
+            column.left_enabled = Self::hand_declares_row(&state, PaintHand::Left, "brush_size");
+            column.right_enabled = Self::hand_declares_row(&state, PaintHand::Right, "brush_size");
+            brush_size_columns.push(column);
+        }
+        for (id, label) in [("decrease", "-"), ("increase", "+")] {
+            let mut column = PropertyMatrixColumn::new(id, label);
             column.left_enabled = Self::hand_declares_row(&state, PaintHand::Left, "brush_size");
             column.right_enabled = Self::hand_declares_row(&state, PaintHand::Right, "brush_size");
             brush_size_columns.push(column);
@@ -229,7 +237,8 @@ impl HandSettingsModule {
             column.left_value = left.picker_detail == value;
             column.right_value = right.picker_detail == value;
             column.left_enabled = Self::hand_declares_row(&state, PaintHand::Left, "picker_detail");
-            column.right_enabled = Self::hand_declares_row(&state, PaintHand::Right, "picker_detail");
+            column.right_enabled =
+                Self::hand_declares_row(&state, PaintHand::Right, "picker_detail");
             picker_detail_columns.push(column);
         }
 
@@ -252,11 +261,22 @@ impl HandSettingsModule {
             let mut column = PropertyMatrixColumn::new(id, label);
             column.left_value = left.detailer_multi_weight == value;
             column.right_value = right.detailer_multi_weight == value;
-            column.left_enabled =
-                Self::hand_declares_row(&state, PaintHand::Left, "multi_weight");
+            column.left_enabled = Self::hand_declares_row(&state, PaintHand::Left, "multi_weight");
             column.right_enabled =
                 Self::hand_declares_row(&state, PaintHand::Right, "multi_weight");
             multi_weight_columns.push(column);
+        }
+
+        let mut detailer_color_columns = Vec::new();
+        for (id, label, indexed) in [("free", "free", false), ("indexed", "indexed", true)] {
+            let mut column = PropertyMatrixColumn::new(id, label);
+            column.left_value = left.detailer_indexed_color == indexed;
+            column.right_value = right.detailer_indexed_color == indexed;
+            column.left_enabled =
+                Self::hand_declares_row(&state, PaintHand::Left, "detailer_indexed_color");
+            column.right_enabled =
+                Self::hand_declares_row(&state, PaintHand::Right, "detailer_indexed_color");
+            detailer_color_columns.push(column);
         }
 
         let char_step = state.text_options.char_step;
@@ -385,6 +405,16 @@ impl HandSettingsModule {
                 label: "wt".into(),
                 columns: multi_weight_columns,
                 token_width: 6,
+            });
+        }
+        // Detailer's per-hand blend mode: "free" keeps the ratio lerp and
+        // "indexed" snaps it to the document palette.
+        if Self::tool_row_used(&state, "detailer_indexed_color") {
+            rows.push(PropertyRow::Matrix {
+                id: "detailer_indexed_color".into(),
+                label: "color".into(),
+                columns: detailer_color_columns,
+                token_width: 7,
             });
         }
         if Self::tool_row_used(&state, "text_char_step") {
@@ -576,11 +606,21 @@ impl HandSettingsModule {
                 };
                 self.selection.borrow_mut().set_mode(mode);
             }
-            "brush_size" => {
-                if let Ok(size) = column_id.parse::<i32>() {
+            "brush_size" => match column_id.as_str() {
+                "decrease" => {
+                    let size = state.brush_size_for_hand(hand).saturating_sub(1);
                     state.set_brush_size_for_hand(hand, size);
                 }
-            }
+                "increase" => {
+                    let size = state.brush_size_for_hand(hand).saturating_add(1);
+                    state.set_brush_size_for_hand(hand, size);
+                }
+                _ => {
+                    if let Ok(size) = column_id.parse::<i32>() {
+                        state.set_brush_size_for_hand(hand, size);
+                    }
+                }
+            },
             "fill_connectivity" => {
                 let connectivity = match column_id.as_str() {
                     "adj" => FillConnectivity::Adjacent,
@@ -648,6 +688,14 @@ impl HandSettingsModule {
                 };
                 state.set_detailer_multi_weight_for_hand(hand, multi_weight);
             }
+            "detailer_indexed_color" => {
+                let indexed_color = match column_id.as_str() {
+                    "free" => false,
+                    "indexed" => true,
+                    _ => return,
+                };
+                state.set_detailer_indexed_color_for_hand(hand, indexed_color);
+            }
             _ => {}
         }
     }
@@ -705,18 +753,36 @@ impl Module for HandSettingsModule {
                 ),
             ));
         }
+        let property_hotspots_start = custom.len();
         custom.extend(PropertyRows::hotspots(self.rect, &rows, HAND_BLOCK_ROWS));
-        // J 2026-09-10: the Select and Edit rows speak as whole rows, not
-        // per-token — their copy carries the per-hand channel truth.
-        for hotspot in custom.iter_mut() {
-            match hotspot.title.as_str() {
-                "Select" => {
-                    hotspot.description = "lock a graphic, color, or weight channel per hand for selection oriented tool use. like fill sensing adjacent tiles".into();
-                }
-                "Edit" => {
-                    hotspot.description = "lock or unlock a graphic, color, or weight channel per hand for placement oriented tool use. like fill placing down the actual content".into();
-                }
-                _ => {}
+        // Some rows speak as a whole row, not per-token — their copy carries
+        // richer per-hand truth than the generic "click a token" instruction.
+        // Overriding by each row's own `id` (not `hotspot.title`, which is
+        // only the display label) matters here: two different rows share
+        // the label "fill" (the Fill tool's own adjacency row and the
+        // shared lasso/vector fill-source row), so matching on the label
+        // would wrongly apply one row's copy to the other. `rows` and the
+        // hotspots `PropertyRows::hotspots` just appended share the same
+        // order and skip the same rows (`Separator` emits no hotspot), so
+        // zipping them walks every property-row hotspot against its id.
+        let row_ids = rows.iter().filter_map(|row| match row {
+            PropertyRow::Separator => None,
+            PropertyRow::Matrix { id, .. }
+            | PropertyRow::NumberRow { id, .. }
+            | PropertyRow::ListSwitchRow { id, .. } => Some(id.as_str()),
+            PropertyRow::Info { .. } => None,
+        });
+        for (hotspot, id) in custom[property_hotspots_start..].iter_mut().zip(row_ids) {
+            let description = match id {
+                "select" => Some("lock a graphic, color, or weight channel per hand for selection oriented tool use. like fill sensing adjacent tiles"),
+                "edit" => Some("lock or unlock a graphic, color, or weight channel per hand for placement oriented tool use. like fill placing down the actual content"),
+                "stroke" => Some("which hand's content draws the outline: left or right hand's graphic, color, and weight, or none to leave the path unpainted. lasso and vector only; renders last, so it wins over fill on the shared line"),
+                "fill" => Some("which hand's content fills the shape: left or right hand's graphic, color, and weight, or none to leave it unpainted. lasso and vector only"),
+                "detailer_indexed_color" => Some("free blends the touched ink toward the hand color; indexed snaps that blend to the file palette"),
+                _ => None,
+            };
+            if let Some(description) = description {
+                hotspot.description = description.to_string();
             }
         }
         self.gizmos.hotspots_with(self.rect, custom)
@@ -1072,6 +1138,29 @@ mod tests {
     }
 
     #[test]
+    fn brush_size_nudges_adjust_the_equipped_tools_own_size() {
+        let state = tool_state();
+        state
+            .borrow_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        let mut module =
+            HandSettingsModule::new("hands", rect(), state.clone(), selection(), number_edit());
+
+        for _ in 0..44 {
+            module.apply_property_hit(PropertyHit::Matrix {
+                row_id: "brush_size".into(),
+                side: PropertyMatrixSide::Left,
+                column_id: "increase".into(),
+            });
+        }
+        assert_eq!(state.borrow().brush_size_for_hand(PaintHand::Left), 45);
+        state
+            .borrow_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
+        assert_eq!(state.borrow().brush_size_for_hand(PaintHand::Left), 1);
+    }
+
+    #[test]
     fn clicking_fill_tokens_updates_only_the_matching_hand() {
         let state = tool_state();
         state
@@ -1211,6 +1300,80 @@ mod tests {
     }
 
     #[test]
+    fn stroke_and_fill_tooltips_describe_the_hand_authoring_source_not_the_click_mechanics() {
+        let state = tool_state();
+        state
+            .borrow_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Vector);
+        let module =
+            HandSettingsModule::new("hands", rect(), state.clone(), selection(), number_edit());
+
+        let hotspots = module.hotspots();
+        let stroke = hotspots
+            .iter()
+            .find(|hotspot| hotspot.title == "stroke")
+            .expect("stroke row has a hotspot");
+        assert!(stroke.description.contains("outline"));
+        let fill = hotspots
+            .iter()
+            .find(|hotspot| hotspot.title == "fill")
+            .expect("fill row has a hotspot");
+        assert!(fill.description.contains("fills the shape"));
+
+        // The Fill tool's own adjacency row shares the label "fill" with the
+        // stroke/fill source row above — it must keep its own generic
+        // click-mechanics copy, not the source row's override (ids, not
+        // display labels, must drive the override).
+        state
+            .borrow_mut()
+            .set_tool_for_hand(PaintHand::Right, PaintTool::Fill);
+        let module =
+            HandSettingsModule::new("hands", rect(), state.clone(), selection(), number_edit());
+        let hotspots = module.hotspots();
+        let fill_connectivity = hotspots
+            .iter()
+            .filter(|hotspot| hotspot.title == "fill")
+            .find(|hotspot| !hotspot.description.contains("fills the shape"))
+            .expect("the Fill tool's own fill-connectivity row keeps its generic copy");
+        assert!(fill_connectivity.description.contains("click a token"));
+    }
+
+    #[test]
+    fn detailer_color_mode_is_per_hand_and_only_visible_for_detailer() {
+        let state = tool_state();
+        let mut module =
+            HandSettingsModule::new("hands", rect(), state.clone(), selection(), number_edit());
+        assert!(module.build_rows().into_iter().all(|row| match row {
+            PropertyRow::Matrix { id, .. } => id != "detailer_indexed_color",
+            _ => true,
+        }));
+
+        state
+            .borrow_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        let color_row = module
+            .build_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                PropertyRow::Matrix { id, columns, .. } if id == "detailer_indexed_color" => {
+                    Some(columns)
+                }
+                _ => None,
+            })
+            .expect("the Detailer exposes its free/indexed color row");
+        assert!(color_row.iter().all(|column| column.left_enabled));
+        assert!(color_row.iter().all(|column| !column.right_enabled));
+
+        module.apply_property_hit(PropertyHit::Matrix {
+            row_id: "detailer_indexed_color".into(),
+            side: PropertyMatrixSide::Left,
+            column_id: "indexed".into(),
+        });
+        assert!(state.borrow().left_hand.detailer_indexed_color);
+        assert!(!state.borrow().right_hand.detailer_indexed_color);
+    }
+
+    #[test]
     fn rows_only_include_tool_properties_the_equipped_tools_use() {
         let state = tool_state();
         let mut module =
@@ -1326,7 +1489,9 @@ mod tests {
             .expect("picker exposes the detail row");
         assert!(columns.iter().all(|column| column.left_enabled));
         assert!(columns.iter().all(|column| !column.right_enabled));
-        assert!(columns.iter().any(|column| column.id == "layer" && column.left_value));
+        assert!(columns
+            .iter()
+            .any(|column| column.id == "layer" && column.left_value));
 
         module.apply_property_hit(PropertyHit::Matrix {
             row_id: "picker_detail".into(),

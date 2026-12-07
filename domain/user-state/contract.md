@@ -6,8 +6,8 @@ Own the machine-local user session state that survives app restarts on one machi
 ## owns
 - the `PainterUserSessionState` shape and its `schema_version`
 - per-user state file naming and path resolution under the artifacts root
-- load/save/round-trip semantics for machine-local user session state
-- default camera resolution for persisted sessions
+- load/save/round-trip semantics for machine-local user session state, including per-tool per-hand brush sizes and Detailer’s per-hand add/erase, multi-weight, and color modes with legacy defaults
+- fresh-session camera defaults
 
 ## does not own
 - saved painter documents or their schema (`file/file-schema/`, `file/storage/`)

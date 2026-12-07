@@ -34,12 +34,12 @@ use thaum_painter_domain::{
         sync_canvas_from_active_layer,
     },
     text_entry::{cursor_overlay_group, TextEntryKey, TextEntryOutcome, TextEntryState},
-    Canvas, CanvasBounds, DetailerSession, DrawingSpaceWheelMode, LayerRow, LayersPanelState,
-    PaintCanvasBoundsModule, PaintHand, PaintTool, PainterSelection, PainterUserSessionState,
-    PersistedPainterUiState, SelectionMode, SessionDiscoveredHost, SessionIdentity,
-    SessionPanelAction, SessionPanelState, SessionRosterRow, SharedDocumentPaths,
+    Canvas, CanvasBounds, ColorEntryEdit, DetailerSession, DrawingSpaceWheelMode, LayerRow,
+    LayersPanelState, PaintCanvasBoundsModule, PaintHand, PaintTool, PainterSelection,
+    PainterUserSessionState, PersistedPainterUiState, SelectionMode, SessionDiscoveredHost,
+    SessionIdentity, SessionPanelAction, SessionPanelState, SessionRosterRow, SharedDocumentPaths,
     SharedDocumentRuntime, TimelineState, ToolPreset, ToolState, UnsupportedFileError,
-    DEFAULT_SELECTION_CHANNEL_ID, ColorEntryEdit,
+    DEFAULT_SELECTION_CHANNEL_ID,
 };
 use thaum_renderer_boot::{
     boot_renderer, cell_clip_size_for_state, run_renderer_window_with_state_frame_provider,
@@ -52,9 +52,9 @@ use thaum_renderer_domain::{
     shape_fade::fade::ShapeFade, shape_fade::font_tiles::FontSetTiles, tooltip_card_group,
     ActionBindingMap, ActionName, CameraDepthLink, CameraLayersLink, CameraZoomCommand,
     CameraZoomLink, CellPoint, CommandBar, CommandBarButton, CommandBarClickOutcome, Composition,
-    ControlActionRow, ControlsProfile, GlyphFontSet, ModulePointerButton, ModulePointerEvent,
-    ModuleRect, ModuleRegistry, PersistedRendererUiSessionState, RawInput, RenderQualityProfile,
-    TooltipState, TypingMode, TypingRoute, UiColorRole, UiPalette, GlyphCellProfile,
+    ControlActionRow, ControlsProfile, GlyphCellProfile, GlyphFontSet, ModulePointerButton,
+    ModulePointerEvent, ModuleRect, ModuleRegistry, PersistedRendererUiSessionState, RawInput,
+    RenderQualityProfile, TooltipState, TypingMode, TypingRoute, UiColorRole, UiPalette,
     MAX_VISIBLE_PLANE_RADIUS,
 };
 use winit::keyboard::KeyCode;
@@ -87,11 +87,19 @@ fn apply_glyph_profile_env(config: &mut BootConfig) -> Result<bool> {
     }
     let width = env::var("THAUM_GLYPH_CELL_WIDTH")
         .ok()
-        .map(|value| value.parse::<usize>().context("THAUM_GLYPH_CELL_WIDTH must be an integer"))
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .context("THAUM_GLYPH_CELL_WIDTH must be an integer")
+        })
         .transpose()?;
     let height = env::var("THAUM_GLYPH_CELL_HEIGHT")
         .ok()
-        .map(|value| value.parse::<usize>().context("THAUM_GLYPH_CELL_HEIGHT must be an integer"))
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .context("THAUM_GLYPH_CELL_HEIGHT must be an integer")
+        })
         .transpose()?;
     if width.is_some() || height.is_some() {
         config.glyph_cell_profile = GlyphCellProfile::new(
@@ -635,11 +643,8 @@ fn apply_join_result(
             *shared_document = SharedDocumentRuntime::new(snapshot);
             // The joined snapshot carries the file's background truth: seed
             // the live handle from it so the widget and the window follow.
-            *drawing_space_background.borrow_mut() = shared_document
-                .document
-                .background
-                .as_ref()
-                .map(|b| b.rgb);
+            *drawing_space_background.borrow_mut() =
+                shared_document.document.background.as_ref().map(|b| b.rgb);
             *shared_document_paths =
                 painter_shared_document_paths(&shared_document.document.document_id);
             *active_layer_id =
@@ -749,16 +754,25 @@ fn begin_canvas_press_if_eligible(
         typing_mode.begin(typing_reserved_inputs(bindings));
     }
     let detailer_brush_size = tool_state.borrow().hand_state(hand).brush_size;
-    pointer_strokes.paint_detailer_at_cell_local(
+    pointer_strokes.paint_detailer_at_cell_local_in_view(
         &mut canvas_pointer_context(
-            tool_state, selection, canvas, shared_document, shared_document_paths,
-            shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-            graphic_fade, detailer_session,
+            tool_state,
+            selection,
+            canvas,
+            shared_document,
+            shared_document_paths,
+            shared_action_counter,
+            session_user_id,
+            active_layer_id,
+            persist_to_disk,
+            graphic_fade,
+            detailer_session,
         ),
         hand,
         position,
         detailer_cell_local,
         detailer_brush_size,
+        view_orientation,
     );
 }
 
@@ -851,9 +865,17 @@ fn continue_canvas_drag_if_eligible(
             pointer_strokes.cancel(hand);
             pointer_strokes.cancel_detailer_for_hand(
                 &mut canvas_pointer_context(
-                    tool_state, selection, canvas, shared_document, shared_document_paths,
-                    shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-                    graphic_fade, detailer_session,
+                    tool_state,
+                    selection,
+                    canvas,
+                    shared_document,
+                    shared_document_paths,
+                    shared_action_counter,
+                    session_user_id,
+                    active_layer_id,
+                    persist_to_disk,
+                    graphic_fade,
+                    detailer_session,
                 ),
                 hand,
             );
@@ -861,9 +883,17 @@ fn continue_canvas_drag_if_eligible(
         DragRoute::Canvas(position) => {
             pointer_strokes.continue_drag(
                 &mut canvas_pointer_context(
-                    tool_state, selection, canvas, shared_document, shared_document_paths,
-                    shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-                    graphic_fade, detailer_session,
+                    tool_state,
+                    selection,
+                    canvas,
+                    shared_document,
+                    shared_document_paths,
+                    shared_action_counter,
+                    session_user_id,
+                    active_layer_id,
+                    persist_to_disk,
+                    graphic_fade,
+                    detailer_session,
                 ),
                 hand,
                 position,
@@ -871,16 +901,25 @@ fn continue_canvas_drag_if_eligible(
                 view_orientation,
             );
             let detailer_brush_size = tool_state.borrow().hand_state(hand).brush_size;
-            pointer_strokes.paint_detailer_at_cell_local(
+            pointer_strokes.paint_detailer_at_cell_local_in_view(
                 &mut canvas_pointer_context(
-                    tool_state, selection, canvas, shared_document, shared_document_paths,
-                    shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-                    graphic_fade, detailer_session,
+                    tool_state,
+                    selection,
+                    canvas,
+                    shared_document,
+                    shared_document_paths,
+                    shared_action_counter,
+                    session_user_id,
+                    active_layer_id,
+                    persist_to_disk,
+                    graphic_fade,
+                    detailer_session,
                 ),
                 hand,
                 position,
                 detailer_cell_local,
                 detailer_brush_size,
+                view_orientation,
             );
         }
         DragRoute::Ignored => {}
@@ -924,9 +963,17 @@ fn finish_canvas_release(
     if left_released {
         pointer_strokes.finish_detailer_for_hand(
             &mut canvas_pointer_context(
-                tool_state, selection, canvas, shared_document, shared_document_paths,
-                shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-                graphic_fade, detailer_session,
+                tool_state,
+                selection,
+                canvas,
+                shared_document,
+                shared_document_paths,
+                shared_action_counter,
+                session_user_id,
+                active_layer_id,
+                persist_to_disk,
+                graphic_fade,
+                detailer_session,
             ),
             PaintHand::Left,
         );
@@ -934,9 +981,17 @@ fn finish_canvas_release(
     if right_released {
         pointer_strokes.finish_detailer_for_hand(
             &mut canvas_pointer_context(
-                tool_state, selection, canvas, shared_document, shared_document_paths,
-                shared_action_counter, session_user_id, active_layer_id, persist_to_disk,
-                graphic_fade, detailer_session,
+                tool_state,
+                selection,
+                canvas,
+                shared_document,
+                shared_document_paths,
+                shared_action_counter,
+                session_user_id,
+                active_layer_id,
+                persist_to_disk,
+                graphic_fade,
+                detailer_session,
             ),
             PaintHand::Right,
         );
@@ -2823,6 +2878,18 @@ fn main() -> Result<()> {
     let mut autosave_seen_document_id = shared_document.document.document_id.clone();
     let mut autosave_seen_document_root = current_document_root.clone();
     let mut last_document_autosave_at = Instant::now();
+    // Layer-visualizer delta envelope (J 2026-12-06): tracks whether the
+    // camera's focus plane (depth, swing, or roll) changed since the last
+    // frame, and the last tick's wall-clock time, so the frame loop below
+    // can snap `delta_strength` to full on a change and ease it back to
+    // zero over a fixed window otherwise.
+    let mut layer_visualizer_last_camera_signature: Option<(
+        i32,
+        thaum_renderer_domain::CameraSwing,
+        thaum_renderer_domain::CameraRoll,
+    )> = None;
+    let mut layer_visualizer_last_tick = Instant::now();
+    let mut layer_visualizer_delta_strength: f32 = 0.0;
     let mut last_autosave_fingerprint: Option<String> = None;
 
     let mut state = boot_renderer(config)?;
@@ -2846,6 +2913,10 @@ fn main() -> Result<()> {
     // frame. Parallax's pointer offset is host-fed from the frame input.
     let camera_perspective_profile = Rc::new(RefCell::new(state.camera.perspective));
     let camera_parallax_profile = Rc::new(RefCell::new(state.camera.parallax));
+    // The perspective panel's visualizer row edits only `mode` here; the
+    // frame loop below feeds `delta_strength` (eased envelope) and
+    // `background` (resolved file/UI background) every frame.
+    let camera_layer_visualizer_profile = Rc::new(RefCell::new(state.camera.layer_visualizer));
     // The perspective panel's depth row scrolls the render depth through this
     // link: the frame loop drains its pending wheel steps into the camera and
     // publishes the live focus depth back for the row's display.
@@ -2959,6 +3030,7 @@ fn main() -> Result<()> {
         &ui_palette,
         &camera_perspective_profile,
         &camera_parallax_profile,
+        &camera_layer_visualizer_profile,
         &camera_depth_link,
         &camera_layers_link,
         &camera_zoom_link,
@@ -3149,9 +3221,11 @@ fn main() -> Result<()> {
         let blink_due =
             typing_mode.is_active() && cursor_blink_at.elapsed() >= CURSOR_BLINK_INTERVAL;
         let picker_blink_due = {
-            let (lit_weight, alt_weight) = thaum_painter_domain::preview_weights(&tool_state.borrow());
+            let (lit_weight, alt_weight) =
+                thaum_painter_domain::preview_weights(&tool_state.borrow());
             alt_weight.is_some_and(|alt| alt != lit_weight)
-                && picker_blink_at.elapsed() >= thaum_renderer_breath_fallback_clock::FALLBACK_BREATH_TICK_DURATION
+                && picker_blink_at.elapsed()
+                    >= thaum_renderer_breath_fallback_clock::FALLBACK_BREATH_TICK_DURATION
         };
         // Multiplayer frame seam: publish this frame's new local records
         // (strokes, undo/redo, selections — everything that appended to the
@@ -3734,6 +3808,47 @@ fn main() -> Result<()> {
             CameraZoomCommand::None => {}
         }
         camera_zoom_link.set_current(state.camera.zoom);
+        // Layer-visualizer delta envelope + background resolution (J
+        // 2026-12-06): snaps `delta_strength` to full the instant the focus
+        // plane changes (depth, swing, or roll), then eases it back to zero
+        // over a fixed window once it stops changing. The resolved
+        // background prefers the drawing file's own background, falling
+        // back to the UI background — the same fallback the drawing-space
+        // backdrop box already uses.
+        {
+            const LAYER_VISUALIZER_DELTA_EASE_SECONDS: f32 = 0.5;
+            let now = Instant::now();
+            let dt = now.duration_since(layer_visualizer_last_tick).as_secs_f32();
+            layer_visualizer_last_tick = now;
+            let signature = (
+                state.camera.focus_depth(),
+                state.camera.swing,
+                state.camera.roll,
+            );
+            let changed = layer_visualizer_last_camera_signature
+                .is_some_and(|previous| previous != signature);
+            layer_visualizer_last_camera_signature = Some(signature);
+            if changed {
+                layer_visualizer_delta_strength = 1.0;
+            } else {
+                layer_visualizer_delta_strength = (layer_visualizer_delta_strength
+                    - dt / LAYER_VISUALIZER_DELTA_EASE_SECONDS)
+                    .max(0.0);
+            }
+            let background = drawing_space_background
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| ui_palette.get_rgb(UiColorRole::Background));
+            let mut layer_visualizer = camera_layer_visualizer_profile.borrow_mut();
+            layer_visualizer.delta_strength = layer_visualizer_delta_strength;
+            layer_visualizer.background = [
+                background[0] as f32 / 255.0,
+                background[1] as f32 / 255.0,
+                background[2] as f32 / 255.0,
+                1.0,
+            ];
+        }
+        state.camera.layer_visualizer = *camera_layer_visualizer_profile.borrow();
         let camera = state.camera;
         let view_orientation = camera_view_orientation_for_camera(camera.swing, camera.roll);
         let cell_clip_size = cell_clip_size_for_state(state, frame.surface_size);
@@ -4072,9 +4187,16 @@ fn main() -> Result<()> {
                 pointer_strokes.cancel(PaintHand::Left);
                 pointer_strokes.cancel_detailer_for_hand(
                     &mut canvas_pointer_context(
-                        &tool_state, &selection, &mut canvas, &mut shared_document,
-                        &shared_document_paths, &mut shared_action_counter, &session_user_id,
-                        &mut active_layer_id, persist_to_disk, shape_fade.as_deref(),
+                        &tool_state,
+                        &selection,
+                        &mut canvas,
+                        &mut shared_document,
+                        &shared_document_paths,
+                        &mut shared_action_counter,
+                        &session_user_id,
+                        &mut active_layer_id,
+                        persist_to_disk,
+                        shape_fade.as_deref(),
                         &detailer_session,
                     ),
                     PaintHand::Left,
@@ -4150,9 +4272,16 @@ fn main() -> Result<()> {
                 pointer_strokes.cancel(PaintHand::Right);
                 pointer_strokes.cancel_detailer_for_hand(
                     &mut canvas_pointer_context(
-                        &tool_state, &selection, &mut canvas, &mut shared_document,
-                        &shared_document_paths, &mut shared_action_counter, &session_user_id,
-                        &mut active_layer_id, persist_to_disk, shape_fade.as_deref(),
+                        &tool_state,
+                        &selection,
+                        &mut canvas,
+                        &mut shared_document,
+                        &shared_document_paths,
+                        &mut shared_action_counter,
+                        &session_user_id,
+                        &mut active_layer_id,
+                        persist_to_disk,
+                        shape_fade.as_deref(),
                         &detailer_session,
                     ),
                     PaintHand::Right,
@@ -4575,10 +4704,12 @@ fn main() -> Result<()> {
             .borrow()
             .pending_previews()
             .iter()
-            .map(|(position, _, _)| *position)
+            .map(|(position, _, _, _)| *position)
             .collect();
-        let detailer_replacement = (!detailer_preview_positions.is_empty())
-            .then_some((active_layer_id.as_str(), detailer_preview_positions.as_slice()));
+        let detailer_replacement = (!detailer_preview_positions.is_empty()).then_some((
+            active_layer_id.as_str(),
+            detailer_preview_positions.as_slice(),
+        ));
         groups.extend(build_document_layer_cell_groups(
             &shared_document,
             timeline_state.borrow().current_breath,

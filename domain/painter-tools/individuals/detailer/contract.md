@@ -1,7 +1,7 @@
 # thaum-painter/domain/painter-tools/individuals/detailer
 
 ## purpose
-Register the one Detailer tool and its per-hand add/erase property.
+Register the one Detailer tool and its per-hand add/erase, multi-weight, and free/indexed color properties.
 
 ## owns
 - Detailer registration descriptor
@@ -37,4 +37,7 @@ Register the one Detailer tool and its per-hand add/erase property.
 
 ## notes
 - Add and erase are one per-hand property, never separate registered tools.
-- multi-weight (J 2026-11-09): one per-hand toggle; cross-weight resolve only fires while the hand's weight channel is unlocked — a locked weight keeps the resolve scoped to the cell's own weight.
+- Color mode (J 2026-12-06) is a per-hand Detailer property: `free` retains the coverage-ratio RGB blend and `indexed` snaps that same blend to the open file palette.
+- multi-weight (J 2026-11-09): one per-hand toggle, defaulting to multi; cross-weight resolve only fires while the hand's weight channel is unlocked — a locked weight keeps the resolve scoped to the cell's own weight.
+- A Detailer size is this hand's remembered Detailer size, shared through the standard per-tool size state; Detailer uses a round subcell footprint and supports large programmatic sizes.
+- An additive re-touch of a fully saturated glyph is a valid color-only edit: it keeps that glyph/weight and previews/commits the existing-ink coverage-ratio color blend.
