@@ -191,9 +191,9 @@ J reviewed the delivered Windows build and requested UX refinements before shipp
 - [#] run renderer and painter focused/unit/workspace validation.
 - [#] deliver and manually review a Windows build with J across Grand/Large/Mid/Mini, Navy/Parchment, user-created presets, and scrolling.
 - [+] apply J's review-pass-2 refinements: section renames, equal-share section heights with per-section scrolling, and the UI panel open top-right in all four starter layouts.
-- [ ] validate Linux, Windows, and macOS build/release lanes.
-- [ ] update GitHub release/push only after J approves the delivered Windows build.
-- [ ] mark the plan complete and commit/push approved work.
+- [#] validate Linux, Windows, and macOS build/release lanes.
+- [#] update GitHub release/push only after J approves the delivered Windows build.
+- [#] mark the plan complete and commit/push approved work.
 
 ## post-implementation-notes
 - 2026-12-11: phase-2 landed before the first UI list consumer: `PresetListController` now owns reusable save/apply/rename/delete/scroll mechanics; Painter Tool Presets consumes it with its left/right/middle payload behavior intact. The command-bar RESET LAYOUT action was removed with no replacement button. Focused renderer controller tests, Painter Tool Presets tests, and Painter entrypoint tests are green.
@@ -203,5 +203,6 @@ J reviewed the delivered Windows build and requested UX refinements before shipp
 - 2026-12-11: phase-6 landed: the renderer's **UI** panel composes two independent scrollable preset controllers with application-supplied layout capture/apply callbacks, named color capture/apply, role editing, rename/delete, and no reset action. Focused tests prove layout application leaves palette untouched and color application never invokes the layout callback.
 - 2026-12-11: phases 7–8 landed: Painter stores renderer-owned libraries only in its machine-local user-session envelope, seeds exact Grand/Large/Mid/Mini and Navy/Parchment entries once, and uses a frame-local bridge so the generic UI panel captures/applies the live Painter camera and singleton module registry without owning either. Menu label is **UI**. Focused user-state, authored-capture, entrypoint, UI-module, and shared-controller tests are green. Next: run a Windows build for J's manual review before any release action.
 - 2026-12-11 (review pass 2): J's Windows-build feedback landed. The UI panel's sections are now **interface preset / interface scheme / set scheme**; section viewports split the panel's content rows equally (remainder to the preset lists) and each section scrolls its own overflow, including the seven set-scheme roles; and every starter layout carries the UI panel open, computed right of its rightmost open module and top-aligned with its topmost open module. Camera pan/zoom presets are recorded in `ui-customization/truth.md` as potential future work. Renderer and painter workspaces are green.
-- plan-finished: false
-- project-git-commit: false
+- 2026-12-11 (release): J approved the review-pass-2 Windows build. Version bumped to 0.1.13, tagged, and released through `release-thaum-painter`: GitHub Release v0.1.13 carries all three platform assets (linux tar.gz, windows zip, mac zip) built from pushed painter `76a7f5a` + renderer `0ac94bc`; the website entry/manifest were republished and the GitHub Pages deploy completed, so jartanddesign.com/thaum-painter serves 0.1.13.
+- plan-finished: true
+- project-git-commit: true
