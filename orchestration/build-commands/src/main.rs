@@ -2990,7 +2990,9 @@ fn main() -> Result<()> {
     let tool_presets: Rc<RefCell<Vec<ToolPreset>>> = Rc::new(RefCell::new(
         persisted_session
             .as_ref()
-            .map(|session| session.painter.tool_presets.clone())
+            .map(|session| {
+                thaum_painter_domain::migrate_saved_presets(session.painter.tool_presets.clone())
+            })
             .unwrap_or_else(thaum_painter_domain::starter_presets),
     ));
     let timeline_state = Rc::new(RefCell::new(TimelineState::default()));

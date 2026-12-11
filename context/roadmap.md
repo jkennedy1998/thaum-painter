@@ -35,3 +35,8 @@
 - use `context/third-pass-encapsulation-review.md` as the current call on which seams are ready, which should wait, and which would only split under real implementation pressure.
 - use `context/implementation-ready-shapes.md` as the index for the first concrete saved-file and render-space examples.
 - use `context/example-alignment-review.md` as the current check that the wider contract tree still matches those concrete examples.
+
+## future: loadable UI layout presets (J, 2026-12-11)
+- J: "we need this idea of preset arrangements of the UI in loadable ways — a user should be able to save a preset for their menus so they can organize them. we already save this on recurring boots so the data's there; we could just do a better job of organizing it so users can have presets for it."
+- shape: the persisted module layout (`default_module_layout` in `orchestration/build-commands/src/painter_modules.rs` is today's single default/reset target) becomes a named, saveable/loadable set — e.g. named layout snapshots in user session state, applied like tool presets (click/number-key), with the shipped default being J's 2026-12-11 layout.
+- deliberately NOT in the 2026-12-11 bounded release pass (presets/layout/index-color UX); this note is the record so the concept is not lost.

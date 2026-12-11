@@ -169,7 +169,8 @@ pub use storage::{
 };
 pub use timeline_state::TimelineState;
 pub use tool_presets::{
-    hand_field, preset_for_number_slot, starter_presets, HandFieldDescriptor, ToolPreset,
+    hand_field, migrate_saved_presets, preset_for_number_slot, starter_presets,
+    HandFieldDescriptor, ToolPreset,
     ToolPresetHand, HAND_FIELDS,
 };
 pub use tool_presets_module::ToolPresetsModule;

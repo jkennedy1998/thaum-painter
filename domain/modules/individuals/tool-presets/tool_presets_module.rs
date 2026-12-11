@@ -632,7 +632,8 @@ mod tests {
     #[test]
     fn preset_rows_apply_per_hand() {
         let (tool_state, _, mut presets) = module_with(crate::tool_presets::starter_presets());
-        let preset_y = preset_row_y(&presets, 0);
+        // Row 2 is J's "SELECT AND MOVE": left lasso, right move.
+        let preset_y = preset_row_y(&presets, 2);
         click(&mut presets, 3, preset_y, ModulePointerButton::Left);
         assert_eq!(tool_state.borrow().left_tool, PaintTool::Lasso);
         assert_eq!(tool_state.borrow().right_tool, PaintTool::Brush);
@@ -796,6 +797,6 @@ mod tests {
         assert!(hotspots.iter().any(|hotspot| hotspot.title == "SAVE"));
         assert!(hotspots
             .iter()
-            .any(|hotspot| hotspot.title == "select + move"));
+            .any(|hotspot| hotspot.title == "SELECT AND MOVE"));
     }
 }

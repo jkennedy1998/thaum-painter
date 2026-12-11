@@ -1,8 +1,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use thaum_renderer_domain::{
-    CellColor, CellGraphic, CellWeight, ColorBlockModule, Hotspot, Module, ModulePointerButton,
-    ModulePointerEvent, ModuleRect, PersistedModuleUiState, UiPalette,
+    CellColor, CellGraphic, CellWeight, ColorBlockModule, DoubleClick, Hotspot, Module,
+    ModulePointerButton, ModulePointerEvent, ModuleRect, PersistedModuleUiState, UiPalette,
 };
 
 use crate::{
@@ -26,6 +26,11 @@ pub struct PaintColorBlockModule {
     /// palette edit through the palette module re-bands on the next pass
     /// instead of leaving the field stale.
     applied_palette: RefCell<Vec<[u8; 3]>>,
+    /// Double-right-click detection on the field (J 2026-12-11): a second
+    /// right click resolving to the same indexed color inside the window
+    /// removes that color from the file palette — only while the block is
+    /// clamped (indexed view on), where the pick is a palette entry.
+    field_double_click: DoubleClick<[u8; 3]>,
 }
 
 impl PaintColorBlockModule {
@@ -48,6 +53,7 @@ impl PaintColorBlockModule {
             last_synced_left_rgb: None,
             last_synced_right_rgb: None,
             applied_palette: RefCell::new(applied_palette),
+            field_double_click: DoubleClick::new(),
         }
     }
 
@@ -163,15 +169,32 @@ impl Module for PaintColorBlockModule {
                 }
             }
             ModulePointerEvent::Click {
+                x,
+                y,
                 button: ModulePointerButton::Right,
-                ..
             } => {
                 self.active_hand = Some(PaintHand::Right);
                 self.sync_from_hand(PaintHand::Right);
+                // The indexed color under this click, read before
+                // forwarding picks it: a double-right-click on the same
+                // clamped color removes it from the file palette
+                // (J 2026-12-11). The first click still assigns the hand.
+                let picked_rgb = self.inner.borrow().picked_rgb_at(x, y);
+                let clamped = self.inner.borrow().clamped();
                 let previous = self.inner.borrow().selected_rgb();
                 self.inner.borrow_mut().on_pointer_event(event);
                 if self.inner.borrow().selected_rgb() != previous {
                     self.apply_selected_color_to_hand(PaintHand::Right);
+                }
+                if clamped {
+                    if let Some(rgb) = picked_rgb {
+                        if self
+                            .field_double_click
+                            .note_click(rgb, std::time::Instant::now())
+                        {
+                            self.tool_state.borrow_mut().remove_file_palette_color(rgb);
+                        }
+                    }
                 }
             }
             ModulePointerEvent::Move { .. } => {
@@ -186,6 +209,10 @@ impl Module for PaintColorBlockModule {
             ModulePointerEvent::Up { .. } => {
                 self.inner.borrow_mut().on_pointer_event(event);
                 self.active_hand = None;
+            }
+            ModulePointerEvent::Leave => {
+                self.field_double_click.clear();
+                self.inner.borrow_mut().on_pointer_event(event);
             }
             _ => self.inner.borrow_mut().on_pointer_event(event),
         }
@@ -373,6 +400,52 @@ mod tests {
             magenta_hand(),
             "a removed palette color must stop banding targets"
         );
+    }
+
+    #[test]
+    fn double_right_click_on_a_clamped_color_removes_that_indexed_color() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        let right_click_field = |module: &mut PaintColorBlockModule| {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Right,
+            });
+        };
+
+        // One right click assigns the right hand and removes nothing.
+        right_click_field(&mut module);
+        let picked = module.inner.borrow().selected_rgb();
+        let before = tool_state.borrow().file_palette.len();
+        assert!(tool_state.borrow().file_palette.contains(&picked));
+
+        // The second right click on the same clamped color drops its
+        // palette entry; the hand keeps the color (minus semantics).
+        right_click_field(&mut module);
+        let state = tool_state.borrow();
+        assert_eq!(state.file_palette.len(), before - 1);
+        assert!(!state.file_palette.contains(&picked));
+    }
+
+    #[test]
+    fn double_right_click_in_free_pick_mode_removes_nothing() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        module.inner.borrow_mut().set_clamped(false);
+        let before = tool_state.borrow().file_palette.len();
+
+        for _ in 0..2 {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Right,
+            });
+        }
+
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
     }
 
     #[test]

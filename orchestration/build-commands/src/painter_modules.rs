@@ -314,13 +314,15 @@ pub(crate) fn build_painter_modules(
     modules
 }
 
-/// The painter's default module layout: J's current Linux-build layout
-/// (captured from the persisting user-session state on 2026-09-24), so a
-/// fresh user boots into the same workspace J paints in. Rects are HUD-space;
-/// silence (seamless chrome) defaults to off; hidden flags match J's live
-/// panel visibility. This list is also the reset target for the command
-/// bar's RESET LAYOUT button, so it stays the one default-layout source of
-/// truth.
+/// The painter's default module layout: J's own layout from his live
+/// Windows build (captured from the persisting user-session state on
+/// 2026-12-11), so a fresh user boots into the balanced workspace J
+/// paints in and RESET LAYOUT returns to it. Rects are HUD-space;
+/// silence (seamless chrome) defaults to off; hidden flags match J's
+/// live panel visibility (color picker open beside the color block,
+/// material/session/ui-customization/display/controls closed). This
+/// list is also the reset target for the command bar's RESET LAYOUT
+/// button, so it stays the one default-layout source of truth.
 pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
     fn at(
         module_id: &str,
@@ -333,17 +335,17 @@ pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
         PersistedModuleUiState::new(module_id, ModuleRect { x0, y0, x1, y1 }, false, hidden)
     }
     vec![
-        at("painter_toolbox", -80, 14, -65, 24, false),
-        at("painter_tool_presets", -64, 14, -42, 24, false),
-        at("painter_session_panel", 38, -21, 62, -4, true),
-        at("painter_color_picker", 8, -1, 16, 13, true),
-        at("painter_color_block", 8, -10, 36, 2, false),
+        at("painter_toolbox", -68, 0, -42, 13, false),
+        at("painter_tool_presets", -68, 14, -42, 24, false),
+        at("painter_color_picker", 8, -7, 23, 2, false),
+        at("painter_color_block", 24, 3, 52, 24, false),
         at("painter_material_picker", 17, -1, 36, 13, true),
-        at("painter_graphic_picker", 8, 3, 36, 24, false),
-        at("painter_hand_settings", -80, -4, -42, 13, false),
-        at("paint_canvas_bounds", -41, -25, 7, 24, false),
-        at("painter_layers_panel", -80, -25, -42, -5, false),
-        at("painter_camera_perspective", 8, -25, 36, -11, false),
+        at("painter_graphic_picker", 8, 3, 23, 24, false),
+        at("painter_hand_settings", -68, -21, -42, -1, false),
+        at("paint_canvas_bounds", -41, -21, 7, 24, false),
+        at("painter_layers_panel", 8, -21, 52, -8, false),
+        at("painter_session_panel", 38, -21, 62, -4, true),
+        at("painter_camera_perspective", 24, -7, 52, 2, false),
         at("painter_ui_customization", 37, 6, 62, 19, true),
         at("painter_display_profile", 63, -6, 80, 2, true),
         at("painter_controls_panel", 8, 14, 36, 34, true),
@@ -355,13 +357,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_layout_starts_the_color_palette_closed() {
+    fn default_layout_starts_the_color_palette_open() {
+        // J's 2026-12-11 layout keeps the palette open above the graphic
+        // picker, beside the color block.
         let palette = default_module_layout()
             .into_iter()
             .find(|state| state.module_id == "painter_color_picker")
             .expect("the color palette belongs in the default layout");
 
-        assert!(palette.is_hidden);
+        assert!(!palette.is_hidden);
     }
 
     #[test]

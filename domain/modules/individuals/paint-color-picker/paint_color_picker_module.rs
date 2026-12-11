@@ -1,9 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use thaum_renderer_domain::{
-    Cell, CellColor, CellGraphic, CellGroup, CellPoint, CellWeight, ColorPickerModule, Hotspot,
-    Module, ModulePointerButton, ModulePointerEvent, ModuleRect, PersistedModuleUiState,
-    UiColorRole, UiPalette, WorldPoint,
+    Cell, CellColor, CellGraphic, CellGroup, CellPoint, CellWeight, ColorPickerModule, DoubleClick,
+    Hotspot, Module, ModulePointerButton, ModulePointerEvent, ModuleRect,
+    PersistedModuleUiState, UiColorRole, UiPalette, WorldPoint,
 };
 
 use crate::{
@@ -58,6 +58,10 @@ pub struct PaintColorPickerModule {
     /// re-syncs the swatch list on the next pass instead of leaving the
     /// swatches stale.
     applied_palette: RefCell<Vec<[u8; 3]>>,
+    /// Double-right-click detection on swatches (J 2026-12-11): a second
+    /// right click on the same swatch inside the window removes that
+    /// indexed color, the direct-manipulation twin of the strip's `-`.
+    swatch_double_click: DoubleClick<[u8; 3]>,
 }
 
 impl PaintColorPickerModule {
@@ -81,6 +85,7 @@ impl PaintColorPickerModule {
             palette,
             color_entry,
             applied_palette: RefCell::new(applied_palette),
+            swatch_double_click: DoubleClick::new(),
         }
     }
 
@@ -124,35 +129,38 @@ impl PaintColorPickerModule {
         }
     }
 
+    /// Drop one indexed color from the file palette (the strip's `-` and
+    /// the swatches' double-right-click share this): painted cells keep
+    /// their raw RGB (out of scope by decision, J 2026-10-10), an open
+    /// entry closes, and the selection carries to the color taking the
+    /// removed swatch's display position so repeating the gesture wipes
+    /// the next one in sorted order (J 2026-10-11).
+    fn remove_palette_color(&mut self, rgb: [u8; 3]) {
+        // Where the doomed color sits in the display order, so the color
+        // that takes its slot can become the next selection.
+        let removed_position = {
+            let inner = self.inner.borrow();
+            inner
+                .display_order()
+                .iter()
+                .position(|&index| inner.indexed_palette()[index] == rgb)
+        };
+        self.tool_state.borrow_mut().remove_file_palette_color(rgb);
+        self.color_entry.borrow_mut().take();
+        self.sync_palette();
+        if let Some(position) = removed_position {
+            self.inner.borrow_mut().select_display_position(position);
+        }
+    }
+
     fn handle_strip_click(&mut self, offset: i32) {
         match offset {
             STRIP_MINUS => {
                 // Copy the selection out before mutating: the strip click's
                 // read must not hold the inner borrow through sync_palette.
                 let selected = self.inner.borrow().selected_rgb();
-                // Where the doomed color sits in the display order, so the
-                // color that takes its slot can become the next selection.
-                let removed_position = selected.and_then(|rgb| {
-                    let inner = self.inner.borrow();
-                    inner
-                        .display_order()
-                        .iter()
-                        .position(|&index| inner.indexed_palette()[index] == rgb)
-                });
-                // Minus drops the palette entry only: painted cells keep
-                // their raw RGB (out of scope by decision, J 2026-10-10).
                 if let Some(rgb) = selected {
-                    self.tool_state.borrow_mut().remove_file_palette_color(rgb);
-                }
-                // A minus click also closes an open entry: the click left
-                // the entry fields.
-                self.color_entry.borrow_mut().take();
-                self.sync_palette();
-                // Wipe flow (J 2026-10-11): the selection carries to the
-                // color now at the removed swatch's display position, so
-                // pressing `−` again removes the next one in sorted order.
-                if let Some(position) = removed_position {
-                    self.inner.borrow_mut().select_display_position(position);
+                    self.remove_palette_color(rgb);
                 }
             }
             STRIP_PLUS => {
@@ -325,7 +333,7 @@ impl PaintColorPickerModule {
                 STRIP_MINUS,
                 STRIP_HEX_ROW,
                 "remove color",
-                "click to drop the selected swatch from this file's index palette. painted cells keep their rgb.",
+                "click to drop the selected swatch from this file's index palette, or double-right-click a swatch to drop that one. painted cells keep their rgb.",
             ),
             spot(
                 STRIP_PLUS,
@@ -391,6 +399,9 @@ impl Module for PaintColorPickerModule {
     }
 
     fn on_pointer_event(&mut self, event: ModulePointerEvent) {
+        if matches!(event, ModulePointerEvent::Leave) {
+            self.swatch_double_click.clear();
+        }
         if let ModulePointerEvent::Click {
             x,
             y,
@@ -420,6 +431,17 @@ impl Module for PaintColorPickerModule {
             } => Some(PaintHand::Right),
             _ => None,
         };
+        // The swatch under a right click, read before forwarding selects
+        // it: a double-right-click on one swatch removes its indexed
+        // color (J 2026-12-11). The first click still assigns the hand.
+        let right_clicked_rgb = match event {
+            ModulePointerEvent::Click {
+                x,
+                y,
+                button: ModulePointerButton::Right,
+            } => self.inner.borrow().rgb_at(x, y),
+            _ => None,
+        };
         let previous = self.inner.borrow().selected_rgb();
         self.inner.borrow_mut().on_pointer_event(event);
         // Any click that is not a strip click closes an open entry.
@@ -432,12 +454,21 @@ impl Module for PaintColorPickerModule {
         let Some(rgb) = self.inner.borrow().selected_rgb() else {
             return;
         };
-        if Some(rgb) == previous {
-            return;
+        if Some(rgb) != previous {
+            self.tool_state
+                .borrow_mut()
+                .set_color_for_hand(hand, PaintColor::flat_rgb(rgb[0], rgb[1], rgb[2]));
         }
-        self.tool_state
-            .borrow_mut()
-            .set_color_for_hand(hand, PaintColor::flat_rgb(rgb[0], rgb[1], rgb[2]));
+        if hand == PaintHand::Right {
+            if let Some(clicked) = right_clicked_rgb {
+                if self
+                    .swatch_double_click
+                    .note_click(clicked, std::time::Instant::now())
+                {
+                    self.remove_palette_color(clicked);
+                }
+            }
+        }
     }
 
     fn wants_pointer_capture(&self) -> bool {
@@ -750,6 +781,40 @@ mod tests {
             rect().y0 + STRIP_HEX_ROW,
         );
         assert!(!tool_state.borrow().file_palette.contains(&successor));
+    }
+
+    #[test]
+    fn double_right_click_on_a_swatch_removes_that_indexed_color() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        let right_click_swatch = |this: &mut PaintColorPickerModule, position: i32| {
+            this.on_pointer_event(ModulePointerEvent::Click {
+                x: click_x_for_display_position(position),
+                y: click_y_for_top_row(),
+                button: ModulePointerButton::Right,
+            });
+        };
+
+        // One right click assigns the right hand and removes nothing.
+        right_click_swatch(&mut this, 3);
+        let clicked = this
+            .inner
+            .borrow()
+            .selected_rgb()
+            .expect("a swatch was clicked");
+        let before = tool_state.borrow().file_palette.len();
+        assert!(tool_state.borrow().file_palette.contains(&clicked));
+
+        // The second right click on the same swatch drops its palette
+        // entry; the hand keeps the color (minus semantics).
+        right_click_swatch(&mut this, 3);
+        let state = tool_state.borrow();
+        assert_eq!(state.file_palette.len(), before - 1);
+        assert!(!state.file_palette.contains(&clicked));
+        assert_eq!(
+            state.right_hand.color,
+            PaintColor::flat_rgb(clicked[0], clicked[1], clicked[2])
+        );
     }
 
     #[test]

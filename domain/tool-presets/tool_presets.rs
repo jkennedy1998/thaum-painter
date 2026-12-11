@@ -339,17 +339,203 @@ impl ToolPreset {
     }
 }
 
-/// The starter presets ship so the module is useful before anything is saved
-/// (J 2026-09-24: "yes give it a try since you are making the format anyway").
+/// The starter presets ship so the module is useful before anything is saved.
 ///
-/// 1. "select + move" — left lasso, right move.
-/// 2. "paint + pick" — left brush, right picker with select-opposite.
-/// 3. "ez draw" — left Detailer add, right Detailer erase.
+/// These are J's own three presets, taken verbatim from his live Windows
+/// build's saved session state (2026-12-11) — the set he tuned by hand and
+/// asked to ship instead of the originals:
 ///
-/// These presets carry only their declared mode property — never a hand's
-/// current size, color, glyph, or weight — so applying one changes the tool
-/// workflow without disturbing the drawing material.
+/// 1. "PAINTING" — left Detailer add, right Detailer erase (mode only).
+/// 2. "PICK-CELL ART" — left brush, right picker with select-opposite,
+///    carrying J's full hand snapshot (color/glyph/weight/size/target).
+/// 3. "SELECT AND MOVE" — left lasso with `target: "selection"`, right
+///    move. The selection target is the fix J called out: the original
+///    starter left the lasso on the image target, so it drew with the
+///    lasso instead of making a selection to move.
+///
+/// The JSON below is J's saved `tool_presets` array byte-for-byte in
+/// content (key order normalized by the serializer), parsed through the
+/// same `ToolPreset` shape session state trusts.
 pub fn starter_presets() -> Vec<ToolPreset> {
+    serde_json::from_str(STARTER_PRESETS_JSON).expect("embedded starter presets are valid")
+}
+
+const STARTER_PRESETS_JSON: &str = r#"[
+  {
+    "name": "PAINTING",
+    "left": {
+      "tool": "detailer",
+      "fields": {
+        "detailer_mode": "add"
+      }
+    },
+    "right": {
+      "tool": "detailer",
+      "fields": {
+        "detailer_mode": "erase"
+      }
+    }
+  },
+  {
+    "name": "PICK-CELL ART",
+    "left": {
+      "tool": "brush",
+      "fields": {
+        "brush_size": 1,
+        "color": {
+          "blue": 188,
+          "green": 55,
+          "kind": "flat-rgb",
+          "red": 127
+        },
+        "detailer_indexed_color": true,
+        "detailer_mode": "add",
+        "detailer_multi_weight": true,
+        "edit_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "fill_3d": false,
+        "fill_connectivity": "all",
+        "fill_source": "self",
+        "graphic": {
+          "glyph": "💛",
+          "kind": "glyph"
+        },
+        "pick_opposite_hand": false,
+        "picker_detail": false,
+        "select_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "stroke_source": "self",
+        "target": "image",
+        "weight": 1
+      }
+    },
+    "right": {
+      "tool": "picker",
+      "fields": {
+        "brush_size": 1,
+        "color": {
+          "blue": 235,
+          "green": 235,
+          "kind": "flat-rgb",
+          "red": 235
+        },
+        "detailer_indexed_color": true,
+        "detailer_mode": "erase",
+        "detailer_multi_weight": true,
+        "edit_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "fill_3d": false,
+        "fill_connectivity": "adjacent",
+        "fill_source": "self",
+        "graphic": {
+          "glyph": " ",
+          "kind": "glyph"
+        },
+        "pick_opposite_hand": true,
+        "picker_detail": false,
+        "select_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "stroke_source": "self",
+        "target": "image",
+        "weight": 1
+      }
+    }
+  },
+  {
+    "name": "SELECT AND MOVE",
+    "left": {
+      "tool": "lasso",
+      "fields": {
+        "brush_size": 1,
+        "color": {
+          "blue": 188,
+          "green": 55,
+          "kind": "flat-rgb",
+          "red": 127
+        },
+        "detailer_indexed_color": true,
+        "detailer_mode": "add",
+        "detailer_multi_weight": true,
+        "edit_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "fill_3d": false,
+        "fill_connectivity": "all",
+        "fill_source": "self",
+        "graphic": {
+          "glyph": "💛",
+          "kind": "glyph"
+        },
+        "pick_opposite_hand": false,
+        "picker_detail": false,
+        "select_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "stroke_source": "self",
+        "target": "selection",
+        "weight": 1
+      }
+    },
+    "right": {
+      "tool": "move",
+      "fields": {
+        "brush_size": 1,
+        "color": {
+          "blue": 235,
+          "green": 235,
+          "kind": "flat-rgb",
+          "red": 235
+        },
+        "detailer_indexed_color": true,
+        "detailer_mode": "erase",
+        "detailer_multi_weight": true,
+        "edit_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "fill_3d": false,
+        "fill_connectivity": "adjacent",
+        "fill_source": "self",
+        "graphic": {
+          "glyph": " ",
+          "kind": "glyph"
+        },
+        "pick_opposite_hand": true,
+        "picker_detail": false,
+        "select_channels": {
+          "color": true,
+          "graphic": true,
+          "weight": true
+        },
+        "stroke_source": "self",
+        "target": "image",
+        "weight": 1
+      }
+    }
+  }
+]"#;
+
+/// The original starter set (pre-2026-12-11), kept only so a saved session
+/// still carrying exactly these untouched starters migrates to J's set on
+/// load — a user who customized their presets keeps theirs.
+fn legacy_starter_presets() -> Vec<ToolPreset> {
     let mut pick_opposite = BTreeMap::new();
     pick_opposite.insert("pick_opposite_hand".to_string(), serde_json::json!(true));
     let mut detailer_add = BTreeMap::new();
@@ -382,6 +568,17 @@ pub fn starter_presets() -> Vec<ToolPreset> {
             },
         },
     ]
+}
+
+/// Swap a saved preset list that is still exactly the legacy starter set
+/// for J's current starters; anything a user touched passes through
+/// unchanged. Applied once at boot over the persisted session presets.
+pub fn migrate_saved_presets(saved: Vec<ToolPreset>) -> Vec<ToolPreset> {
+    if saved == legacy_starter_presets() {
+        starter_presets()
+    } else {
+        saved
+    }
 }
 
 /// How many presets the number keys reach (top-row digits 1-9, J
@@ -540,31 +737,52 @@ mod tests {
     fn starter_presets_match_the_declared_modes() {
         let starters = starter_presets();
         assert_eq!(starters.len(), 3);
-        // Mode 1: left lasso, right move.
-        assert_eq!(starters[0].left.tool, "lasso");
-        assert_eq!(starters[0].right.tool, "move");
-        assert!(starters[0].left.fields.is_empty());
-        // Mode 2: left brush (tool only — no color/graphic/weight override),
-        // right picker with select-opposite.
+        // Mode 1 (J's "PAINTING"): both Detailer, with only the add/erase
+        // direction captured — applying it never stomps hand appearance.
+        assert_eq!(starters[0].name, "PAINTING");
+        assert_eq!(starters[0].left.tool, "detailer");
+        assert_eq!(starters[0].right.tool, "detailer");
+        assert_eq!(
+            starters[0].left.fields,
+            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("add"),)])
+        );
+        assert_eq!(
+            starters[0].right.fields,
+            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("erase"),)])
+        );
+        // Mode 2 (J's "PICK-CELL ART"): left brush, right picker with
+        // select-opposite, both carrying J's full hand snapshot.
+        assert_eq!(starters[1].name, "PICK-CELL ART");
         assert_eq!(starters[1].left.tool, "brush");
-        assert!(starters[1].left.fields.is_empty());
+        assert_eq!(starters[1].left.fields["target"], serde_json::json!("image"));
         assert_eq!(starters[1].right.tool, "picker");
         assert_eq!(
             starters[1].right.fields["pick_opposite_hand"],
             serde_json::json!(true)
         );
-        // Mode 3: both Detailer, with only the add/erase direction captured.
-        assert_eq!(starters[2].name, "ez draw");
-        assert_eq!(starters[2].left.tool, "detailer");
-        assert_eq!(starters[2].right.tool, "detailer");
+        // Mode 3 (J's "SELECT AND MOVE"): left lasso targeting the
+        // SELECTION (the fix over the original starter, whose lasso stayed
+        // on the image target and drew instead of selecting), right move.
+        assert_eq!(starters[2].name, "SELECT AND MOVE");
+        assert_eq!(starters[2].left.tool, "lasso");
         assert_eq!(
-            starters[2].left.fields,
-            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("add"),)])
+            starters[2].left.fields["target"],
+            serde_json::json!("selection")
         );
+        assert_eq!(starters[2].right.tool, "move");
+    }
+
+    #[test]
+    fn a_saved_legacy_starter_set_migrates_to_j_s_current_starters() {
+        // A session still carrying the untouched original starters swaps
+        // to J's set; a customized list passes through unchanged.
         assert_eq!(
-            starters[2].right.fields,
-            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("erase"),)])
+            migrate_saved_presets(legacy_starter_presets()),
+            starter_presets()
         );
+        let mut customized = legacy_starter_presets();
+        customized[0].name = "mine".to_string();
+        assert_eq!(migrate_saved_presets(customized.clone()), customized);
     }
 
     #[test]
@@ -572,15 +790,15 @@ mod tests {
         let starters = starter_presets();
         assert_eq!(
             preset_for_number_slot(&starters, 1).map(|p| p.name.as_str()),
-            Some("select + move")
+            Some("PAINTING")
         );
         assert_eq!(
             preset_for_number_slot(&starters, 2).map(|p| p.name.as_str()),
-            Some("paint + pick")
+            Some("PICK-CELL ART")
         );
         assert_eq!(
             preset_for_number_slot(&starters, 3).map(|p| p.name.as_str()),
-            Some("ez draw")
+            Some("SELECT AND MOVE")
         );
         assert!(preset_for_number_slot(&starters, 4).is_none());
         assert!(preset_for_number_slot(&starters, 0).is_none());
@@ -595,16 +813,20 @@ mod tests {
         let right = tool_state.hand_state(PaintHand::Right);
         assert!(right.pick_opposite_hand);
         assert_eq!(tool_state.right_tool, PaintTool::Picker);
-        // The left brush keeps its default appearance: the starter never
-        // overrides color/graphic/weight.
+        // PICK-CELL ART carries J's full left-hand snapshot, so the left
+        // brush lands on his saved color/glyph/weight, not the defaults.
         let left = tool_state.hand_state(PaintHand::Left);
-        assert_eq!(left.graphic, CellGraphic::Glyph('#'));
-        assert_eq!(left.color, crate::paint_color::PaintColor::default());
-        assert_eq!(left.weight_index, 2);
+        assert_eq!(left.graphic, CellGraphic::Glyph('\u{1f49b}'));
+        assert_eq!(
+            left.color,
+            crate::paint_color::PaintColor::flat_rgb(127, 55, 188)
+        );
+        assert_eq!(left.weight_index, 1);
+        assert_eq!(tool_state.left_tool, PaintTool::Brush);
     }
 
     #[test]
-    fn ez_draw_applies_detailer_modes_without_overriding_appearance_or_size() {
+    fn painting_applies_detailer_modes_without_overriding_appearance_or_size() {
         let starters = starter_presets();
         let mut tool_state = ToolState::default();
         tool_state.left_hand.graphic = CellGraphic::Glyph('L');
@@ -618,7 +840,7 @@ mod tests {
         tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
         tool_state.set_tool_for_hand(PaintHand::Right, PaintTool::Brush);
 
-        starters[2].apply_to_runtime(&mut tool_state);
+        starters[0].apply_to_runtime(&mut tool_state);
 
         assert_eq!(tool_state.left_tool, PaintTool::Detailer);
         assert_eq!(tool_state.right_tool, PaintTool::Detailer);
@@ -636,5 +858,19 @@ mod tests {
         assert_eq!(tool_state.right_hand.weight_index, 3);
         assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 7);
         assert_eq!(tool_state.brush_size_for_hand(PaintHand::Right), 9);
+    }
+
+    #[test]
+    fn select_and_move_puts_the_lasso_on_the_selection_target() {
+        let starters = starter_presets();
+        let mut tool_state = ToolState::default();
+        starters[2].apply_to_runtime(&mut tool_state);
+        assert_eq!(tool_state.left_tool, PaintTool::Lasso);
+        assert_eq!(
+            tool_state.hand_state(PaintHand::Left).target,
+            PaintTarget::Selection,
+            "the lasso must select, not draw on the image (J 2026-12-11)"
+        );
+        assert_eq!(tool_state.right_tool, PaintTool::Move);
     }
 }
