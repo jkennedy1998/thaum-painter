@@ -139,6 +139,13 @@ The renderer already persists one live UI snapshot: camera, module rect/seamless
 - tests: each Grand/Large/Mid/Mini entry restores exact authored camera + panel state; Navy/Parchment apply only colors; reset works only in UI; renamed/deleted user presets persist across restart.
 - data: none.
 
+## j-review-pass-2 (2026-12-11, post Windows delivery)
+J reviewed the delivered Windows build and requested UX refinements before shipping:
+- Rename the three UI-panel sections to **interface preset**, **interface scheme**, and **set scheme**.
+- Rebalance the panel vertically: the three sections share the content rows equally, growing with panel height and scrolling their own overflow instead of clipping lower sections.
+- Keep the UI panel open in all four starter layouts, placed right of the open content and top-aligned with the topmost open module; it may start partly outside the standard view.
+- Camera pan/zoom presets: leave as a recorded potential improvement, not this pass (layout presets already capture camera zoom + HUD pan).
+
 ## phases
 ### phase-1 — research + plan refinement
 - [#] inspect all four supplied session-state captures, establish Grand/Large/Mid/Mini zoom ordering, and record Parchment values.
@@ -181,8 +188,9 @@ The renderer already persists one live UI snapshot: camera, module rect/seamless
 - [+] validate all four layouts and both color presets through focused model/session/entrypoint tests; running-app review remains phase-final Windows delivery work.
 
 ### phase-final — closure, builds, approval, release
-- [ ] run renderer and painter focused/unit/workspace validation.
-- [ ] deliver and manually review a Windows build with J across Grand/Large/Mid/Mini, Navy/Parchment, user-created presets, and scrolling.
+- [#] run renderer and painter focused/unit/workspace validation.
+- [#] deliver and manually review a Windows build with J across Grand/Large/Mid/Mini, Navy/Parchment, user-created presets, and scrolling.
+- [+] apply J's review-pass-2 refinements: section renames, equal-share section heights with per-section scrolling, and the UI panel open top-right in all four starter layouts.
 - [ ] validate Linux, Windows, and macOS build/release lanes.
 - [ ] update GitHub release/push only after J approves the delivered Windows build.
 - [ ] mark the plan complete and commit/push approved work.
@@ -194,5 +202,6 @@ The renderer already persists one live UI snapshot: camera, module rect/seamless
 - 2026-12-11: phase-5 landed: `PersistedRendererUiSessionState` now serializes independent layout/color libraries and a guarded one-time initialization marker. Legacy JSON defaults safely; an initialized empty library survives a serialization restart and rejects reseeding.
 - 2026-12-11: phase-6 landed: the renderer's **UI** panel composes two independent scrollable preset controllers with application-supplied layout capture/apply callbacks, named color capture/apply, role editing, rename/delete, and no reset action. Focused tests prove layout application leaves palette untouched and color application never invokes the layout callback.
 - 2026-12-11: phases 7–8 landed: Painter stores renderer-owned libraries only in its machine-local user-session envelope, seeds exact Grand/Large/Mid/Mini and Navy/Parchment entries once, and uses a frame-local bridge so the generic UI panel captures/applies the live Painter camera and singleton module registry without owning either. Menu label is **UI**. Focused user-state, authored-capture, entrypoint, UI-module, and shared-controller tests are green. Next: run a Windows build for J's manual review before any release action.
+- 2026-12-11 (review pass 2): J's Windows-build feedback landed. The UI panel's sections are now **interface preset / interface scheme / set scheme**; section viewports split the panel's content rows equally (remainder to the preset lists) and each section scrolls its own overflow, including the seven set-scheme roles; and every starter layout carries the UI panel open, computed right of its rightmost open module and top-aligned with its topmost open module. Camera pan/zoom presets are recorded in `ui-customization/truth.md` as potential future work. Renderer and painter workspaces are green.
 - plan-finished: false
 - project-git-commit: false

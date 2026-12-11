@@ -384,6 +384,37 @@ pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
     ]
 }
 
+/// The UI panel's authored size for the starter layouts: wide enough for the
+/// longest section label, tall enough that its three sections fit every
+/// current entry plus all seven roles without scrolling (content 20 =
+/// 3 headings + 2 save rows + 4 presets + 4 schemes + 7 roles).
+const UI_PANEL_WIDTH: i32 = 25;
+const UI_PANEL_HEIGHT: i32 = 23;
+
+/// The UI panel always rides open in the starter layouts (J 2026-12-11),
+/// placed to the right of every open module and top-aligned with the
+/// topmost open one. HUD y grows downward, so the top edge is the smallest
+/// y0; the two-cell gap keeps the panel clear of the rightmost content.
+/// The panel may start partly outside the standard view; that is intended.
+pub(crate) fn ui_panel_rect_for(modules: &[PersistedModuleUiState]) -> ModuleRect {
+    let mut visible = modules.iter().filter(|module| !module.is_hidden);
+    let (mut right, mut top) = (i32::MIN, i32::MAX);
+    for module in visible.by_ref() {
+        right = right.max(module.rect.x1);
+        top = top.min(module.rect.y0);
+    }
+    if right == i32::MIN {
+        right = 0;
+        top = 0;
+    }
+    ModuleRect {
+        x0: right + 2,
+        y0: top,
+        x1: right + 2 + UI_PANEL_WIDTH,
+        y1: top + UI_PANEL_HEIGHT,
+    }
+}
+
 /// J-authored starter layouts captured from the supplied Painter session
 /// states. They belong to Painter because module ids and desired first-run
 /// views are application-specific, even though `UiLayoutPreset` is generic.
@@ -433,14 +464,30 @@ pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
             .collect()
     }
 
+    // Each starter layout carries the UI panel open, positioned from its own
+    // open modules rather than a hand-copied rect.
+    fn preset(
+        name: &str,
+        cam: PersistedCameraUiState,
+        entries: &[(&str, [i32; 4], bool)],
+    ) -> UiLayoutPreset {
+        let mut list = modules(entries);
+        list.push(PersistedModuleUiState::new(
+            "painter_ui_customization",
+            ui_panel_rect_for(&list),
+            false,
+            false,
+        ));
+        UiLayoutPreset::new(name, cam, list)
+    }
+
     vec![
-        UiLayoutPreset::new(
+        preset(
             "Grand",
             camera([31, 8, 6], 26, 0.152_587_89, [12, 1], "Delta"),
-            modules(&[
+            &[
                 ("painter_material_picker", [17, -1, 36, 13], true),
                 ("painter_session_panel", [38, -21, 62, -4], true),
-                ("painter_ui_customization", [37, 6, 62, 19], true),
                 ("painter_display_profile", [63, -6, 80, 2], true),
                 ("painter_hand_settings", [-93, -15, -65, 5], false),
                 ("painter_tool_presets", [-93, 20, -65, 30], false),
@@ -452,12 +499,12 @@ pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
                 ("painter_camera_perspective", [-81, 6, -65, 19], false),
                 ("painter_color_block", [22, 9, 69, 30], false),
                 ("painter_controls_panel", [-93, -28, -65, -16], false),
-            ]),
+            ],
         ),
-        UiLayoutPreset::new(
+        preset(
             "Large",
             camera([20, 2, 0], 24, 0.190_734_86, [10, 0], "On"),
-            modules(&[
+            &[
                 ("painter_toolbox", [-68, 0, -42, 13], false),
                 ("painter_tool_presets", [-68, 14, -42, 24], false),
                 ("painter_color_picker", [8, -7, 23, 2], false),
@@ -469,22 +516,20 @@ pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
                 ("painter_layers_panel", [8, -21, 52, -8], false),
                 ("painter_session_panel", [38, -21, 62, -4], true),
                 ("painter_camera_perspective", [24, -7, 52, 2], false),
-                ("painter_ui_customization", [37, 6, 62, 19], true),
                 ("painter_display_profile", [63, -6, 80, 2], true),
                 ("painter_controls_panel", [8, 14, 36, 34], true),
-            ]),
+            ],
         ),
-        UiLayoutPreset::new(
+        preset(
             "Mid",
             camera([48, -3, 6], 26, 0.238_418_58, [29, -10], "Delta"),
-            modules(&[
+            &[
                 ("painter_toolbox", [-81, 6, -65, 19], false),
                 ("painter_tool_presets", [-81, 20, -65, 30], false),
                 ("painter_color_picker", [22, -7, 39, 8], true),
                 ("painter_material_picker", [17, -1, 36, 13], true),
                 ("painter_session_panel", [38, -21, 62, -4], true),
                 ("painter_camera_perspective", [-81, -5, -65, 5], false),
-                ("painter_ui_customization", [37, 6, 62, 19], true),
                 ("painter_display_profile", [63, -6, 80, 2], true),
                 ("painter_controls_panel", [-93, -28, -65, -16], true),
                 ("painter_layers_panel", [-23, 19, 21, 30], false),
@@ -492,17 +537,16 @@ pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
                 ("paint_canvas_bounds", [-64, -5, -24, 30], false),
                 ("painter_color_block", [2, 5, 21, 18], false),
                 ("painter_graphic_picker", [2, -5, 21, 4], false),
-            ]),
+            ],
         ),
-        UiLayoutPreset::new(
+        preset(
             "Mini",
             camera([52, -2, 6], 26, 0.298_023_22, [39, -5], "Delta"),
-            modules(&[
+            &[
                 ("painter_color_picker", [22, -7, 39, 8], true),
                 ("painter_material_picker", [17, -1, 36, 13], true),
                 ("painter_session_panel", [38, -21, 62, -4], true),
                 ("painter_camera_perspective", [-81, -5, -65, 5], true),
-                ("painter_ui_customization", [37, 6, 62, 19], true),
                 ("painter_display_profile", [63, -6, 80, 2], true),
                 ("painter_controls_panel", [-93, -28, -65, -16], true),
                 ("painter_tool_presets", [-81, 9, -65, 21], false),
@@ -512,7 +556,7 @@ pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
                 ("painter_graphic_picker", [-15, -6, 3, 9], false),
                 ("painter_color_block", [-33, -6, -16, 9], false),
                 ("painter_layers_panel", [-33, 10, 3, 21], false),
-            ]),
+            ],
         ),
     ]
 }
@@ -565,6 +609,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0.152_587_89, 0.190_734_86, 0.238_418_58, 0.298_023_22]
         );
+        // The UI panel rides open in every starter layout, so each view shows
+        // one more panel than its authored capture.
         assert_eq!(
             presets
                 .iter()
@@ -574,9 +620,58 @@ mod tests {
                     .filter(|module| !module.is_hidden)
                     .count())
                 .collect::<Vec<_>>(),
-            vec![10, 9, 8, 7]
+            vec![11, 10, 9, 8]
         );
         assert!(presets.iter().all(|preset| preset.modules.len() == 14
             && preset.modules.iter().all(|module| !module.is_seamless)));
+    }
+
+    #[test]
+    fn the_ui_panel_rides_open_top_right_of_each_starter_layout() {
+        for preset in starter_layout_presets() {
+            let ui = preset
+                .modules
+                .iter()
+                .find(|module| module.module_id == "painter_ui_customization")
+                .expect("every starter layout carries the UI panel");
+            assert!(!ui.is_hidden, "{} keeps UI open", preset.name);
+
+            let open = preset
+                .modules
+                .iter()
+                .filter(|module| {
+                    !module.is_hidden && module.module_id != "painter_ui_customization"
+                })
+                .collect::<Vec<_>>();
+            assert!(!open.is_empty());
+            let rightmost = open.iter().map(|module| module.rect.x1).max().unwrap();
+            let topmost = open.iter().map(|module| module.rect.y0).min().unwrap();
+
+            // Right of every open module with a two-cell gap, top-aligned
+            // with the topmost open module (HUD y grows downward).
+            assert_eq!(ui.rect.x0, rightmost + 2, "{} x0", preset.name);
+            assert_eq!(ui.rect.y0, topmost, "{} y0", preset.name);
+            assert!(
+                open.iter().all(|module| module.rect.x1 < ui.rect.x0
+                    || module.rect.y1 < ui.rect.y0
+                    || module.rect.y0 > ui.rect.y1),
+                "{} UI panel overlaps an open module",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_ui_panel_is_tall_enough_to_fit_every_current_section_entry() {
+        // Content 20 rows = 3 headings + 2 save rows + 4 starter layouts +
+        // 4 starter schemes + 7 roles, so nothing scrolls on first run.
+        let presets = starter_layout_presets();
+        let ui = presets[0]
+            .modules
+            .iter()
+            .find(|module| module.module_id == "painter_ui_customization")
+            .expect("UI panel present");
+        assert_eq!(ui.rect.x1 - ui.rect.x0, UI_PANEL_WIDTH);
+        assert_eq!(ui.rect.y1 - ui.rect.y0, UI_PANEL_HEIGHT);
     }
 }
