@@ -591,7 +591,7 @@ pub fn save_painter_user_session_state(path: &Path, state: &PainterUserSessionSt
 /// The painter's default camera: the tuned Linux-boot view captured as the
 /// shared default. Module default rects are HUD-space and tuned against this
 /// camera, so a fresh boot (no user session state) reproduces the intended
-/// layout. Reset layout intentionally does not touch the camera.
+/// layout.
 pub fn painter_default_camera() -> Camera {
     let mut camera = Camera::default();
     camera.focus_target = WorldPoint { x: 26, y: -1, z: 4 };
@@ -643,7 +643,10 @@ mod tests {
         assert_eq!(decoded.to_runtime(), stick_graphic());
     }
 
-    use thaum_renderer_domain::{CommandBar, UiPalette};
+    use thaum_renderer_domain::{
+        Camera, CommandBar, ControlsProfile, PersistedRendererUiSessionState, UiColorPreset,
+        UiLayoutPreset, UiPalette,
+    };
 
     fn sample_painter_state(render_scale_percent: u8) -> PersistedPainterUiState {
         let command_bar = CommandBar::new("bar", UiPalette::default());
@@ -708,6 +711,45 @@ mod tests {
         let text = serde_json::to_string(&state).expect("serialize");
         let restored: PersistedPainterUiState = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(restored.tool_presets, state.tool_presets);
+    }
+
+    #[test]
+    fn renderer_preset_libraries_remain_user_session_only_and_round_trip() {
+        let palette = UiPalette::default();
+        let mut renderer =
+            PersistedRendererUiSessionState::new(Camera::default(), Vec::new(), &palette);
+        assert!(renderer.initialize_preset_library(
+            vec![UiLayoutPreset::capture(
+                "layout",
+                Camera::default(),
+                Vec::new()
+            )],
+            vec![UiColorPreset::parchment()],
+        ));
+        let session = PainterUserSessionState {
+            schema_version: 1,
+            app_id: "thaum-painter".to_string(),
+            user_id: "u".to_string(),
+            workspace_id: "default".to_string(),
+            renderer,
+            painter: sample_painter_state(100),
+            controls_profile: ControlsProfile::new(),
+            session_display_name: None,
+        };
+
+        let restored: PainterUserSessionState = serde_json::from_str(
+            &serde_json::to_string(&session).expect("serialize painter user session"),
+        )
+        .expect("deserialize painter user session");
+        assert_eq!(
+            restored.renderer.layout_presets,
+            session.renderer.layout_presets
+        );
+        assert_eq!(
+            restored.renderer.color_presets,
+            session.renderer.color_presets
+        );
+        assert!(restored.renderer.preset_library_initialized);
     }
 
     #[test]

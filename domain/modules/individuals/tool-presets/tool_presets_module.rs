@@ -24,16 +24,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use thaum_renderer_domain::{
-    push_text_cells, text_entry::TextEntryField, title_hotspot, Cell, CellGraphic, CellGroup,
-    CellGroupIntakeBehavior, CellPoint, CellWeight, DoubleClick, GizmoBar, GizmoClickOutcome,
-    GizmoKind, GizmoState, Hotspot, Module, ModulePointerButton, ModulePointerEvent, ModuleRect,
-    PanelChrome, PersistedModuleUiState, UiColorRole, UiPalette, WorldPoint,
+    push_text_cells, title_hotspot, Cell, CellGraphic, CellGroup, CellGroupIntakeBehavior,
+    CellPoint, CellWeight, GizmoBar, GizmoClickOutcome, GizmoKind, GizmoState, Hotspot, Module,
+    ModulePointerButton, ModulePointerEvent, ModuleRect, PanelChrome, PersistedModuleUiState,
+    PresetListAction, PresetListController, UiColorRole, UiPalette, WorldPoint,
 };
 
 use crate::tool_presets::{ToolPreset, HAND_FIELDS};
 use crate::tool_state::{PaintHand, ToolState};
-
-const RENAME_MAX_CHARS: usize = 24;
 
 /// Which module row sits under a pointer position.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,11 +40,6 @@ enum Row {
     SaveOptions,
     FieldToggle(usize),
     Preset(usize),
-}
-
-struct RenameSession {
-    index: usize,
-    field: TextEntryField,
 }
 
 pub struct ToolPresetsModule {
@@ -65,9 +58,7 @@ pub struct ToolPresetsModule {
     /// Whether the save-options capture-toggle list is expanded. Collapsed
     /// by default: the list lives behind one `save options` line.
     save_options_open: bool,
-    rename_double_click: DoubleClick<usize>,
-    delete_double_click: DoubleClick<usize>,
-    rename: Option<RenameSession>,
+    preset_list: PresetListController,
 }
 
 impl ToolPresetsModule {
@@ -92,9 +83,7 @@ impl ToolPresetsModule {
                 .map(|field| field.key.to_string())
                 .collect(),
             save_options_open: false,
-            rename_double_click: DoubleClick::new(),
-            delete_double_click: DoubleClick::new(),
-            rename: None,
+            preset_list: PresetListController::new(),
         }
     }
 
@@ -354,12 +343,7 @@ impl Module for ToolPresetsModule {
                         weight,
                         ..Cell::default()
                     });
-                    let display = match &self.rename {
-                        Some(session) if session.index == preset_index => {
-                            format!("{}: {}", preset.name, session.field.display())
-                        }
-                        _ => preset.name.clone(),
-                    };
+                    let display = self.preset_list.rename_display(preset_index, &preset.name);
                     push_text_cells(&mut cells, content_x + 3, y, &display, color, weight, max_x);
                 }
             }
@@ -382,7 +366,7 @@ impl Module for ToolPresetsModule {
                 };
                 match row {
                     Row::Save => {
-                        if button == ModulePointerButton::Left {
+                        if self.preset_list.on_save_click(button) == Some(PresetListAction::Save) {
                             let count = self.presets.borrow().len();
                             let captured = ToolPreset::capture(
                                 format!("preset {}", count + 1),
@@ -405,46 +389,34 @@ impl Module for ToolPresetsModule {
                             }
                         }
                     }
-                    Row::Preset(preset_index) => {
-                        let now = Instant::now();
-                        if button == ModulePointerButton::Left
-                            && self.rename_double_click.note_click(preset_index, now)
-                        {
-                            // Double left click: inline rename (J
-                            // 2026-09-24). The first click already applied
-                            // the preset, the second starts the rename.
-                            let mut field = TextEntryField::new(RENAME_MAX_CHARS, "name + enter");
-                            field.focus();
-                            self.rename = Some(RenameSession {
-                                index: preset_index,
-                                field,
-                            });
-                            return;
-                        }
-                        if button == ModulePointerButton::Right
-                            && self.delete_double_click.note_click(preset_index, now)
-                        {
-                            // Double right click: delete (J 2026-09-24).
-                            if self.presets.borrow().len() > preset_index {
-                                self.presets.borrow_mut().remove(preset_index);
+                    Row::Preset(preset_index) => match self.preset_list.on_preset_click(
+                        preset_index,
+                        button,
+                        Instant::now(),
+                    ) {
+                        Some(PresetListAction::Apply { index, button }) => {
+                            let preset = match self.presets.borrow().get(index) {
+                                Some(preset) => preset.clone(),
+                                None => return,
+                            };
+                            let mut tool_state = self.tool_state.borrow_mut();
+                            match button {
+                                ModulePointerButton::Left => preset
+                                    .left
+                                    .apply_to_runtime(&mut tool_state, PaintHand::Left),
+                                ModulePointerButton::Right => preset
+                                    .right
+                                    .apply_to_runtime(&mut tool_state, PaintHand::Right),
+                                ModulePointerButton::Middle => preset.apply_to_runtime(&mut tool_state),
                             }
-                            return;
                         }
-                        let preset = match self.presets.borrow().get(preset_index) {
-                            Some(preset) => preset.clone(),
-                            None => return,
-                        };
-                        let mut tool_state = self.tool_state.borrow_mut();
-                        match button {
-                            ModulePointerButton::Left => preset
-                                .left
-                                .apply_to_runtime(&mut tool_state, PaintHand::Left),
-                            ModulePointerButton::Right => preset
-                                .right
-                                .apply_to_runtime(&mut tool_state, PaintHand::Right),
-                            ModulePointerButton::Middle => preset.apply_to_runtime(&mut tool_state),
+                        Some(PresetListAction::Delete { index }) => {
+                            if self.presets.borrow().len() > index {
+                                self.presets.borrow_mut().remove(index);
+                            }
                         }
-                    }
+                        None | Some(PresetListAction::Save) | Some(PresetListAction::Rename { .. }) => {}
+                    },
                 }
             }
             ModulePointerEvent::Move { x, y } => {
@@ -468,29 +440,18 @@ impl Module for ToolPresetsModule {
         }
     }
 
-    /// Inline-rename key entry: keys are consumed only while a rename is
-    /// active; otherwise every key falls through to normal dispatch.
+    /// Inline rename is driven by the shared preset-list controller; this
+    /// module only applies a committed name to its tool-preset payload.
     fn on_key_capture(&mut self, label: &str) -> bool {
-        if self.hidden {
+        if self.hidden || !self.preset_list.is_renaming() {
             return false;
         }
-        let Some(session) = self.rename.as_mut() else {
-            return false;
-        };
-        let consumed = session.field.handle_key_label(label);
-        if let Some(name) = session.field.take_commit() {
-            let session = self.rename.take().expect("rename session just checked");
-            let name = name.trim().to_string();
-            if !name.is_empty() {
-                let mut presets = self.presets.borrow_mut();
-                if let Some(preset) = presets.get_mut(session.index) {
-                    preset.name = name;
-                }
+        if let Some(PresetListAction::Rename { index, name }) = self.preset_list.on_key_capture(label) {
+            if let Some(preset) = self.presets.borrow_mut().get_mut(index) {
+                preset.name = name;
             }
-        } else if label == "ESCAPE" {
-            self.rename = None;
         }
-        consumed
+        true
     }
 
     fn wants_pointer_capture(&self) -> bool {
@@ -651,11 +612,11 @@ mod tests {
         let preset_y = preset_row_y(&presets, 0);
         click(&mut presets, 3, preset_y, ModulePointerButton::Left);
         click(&mut presets, 3, preset_y, ModulePointerButton::Left);
-        assert!(presets.rename.is_some());
+        assert!(presets.preset_list.is_renaming());
         // Typed keys route through key capture while the rename is active.
         assert!(presets.on_key_capture("J"));
         assert!(presets.on_key_capture("ENTER"));
-        assert!(presets.rename.is_none());
+        assert!(!presets.preset_list.is_renaming());
         assert_eq!(presets.presets.borrow()[0].name, "J");
     }
 
@@ -667,7 +628,7 @@ mod tests {
         click(&mut presets, 3, preset_y, ModulePointerButton::Left);
         assert!(presets.on_key_capture("Q"));
         assert!(presets.on_key_capture("ESCAPE"));
-        assert!(presets.rename.is_none());
+        assert!(!presets.preset_list.is_renaming());
         assert_eq!(
             presets.presets.borrow()[0].name,
             crate::tool_presets::starter_presets()[0].name
@@ -691,7 +652,7 @@ mod tests {
         let preset_y = preset_row_y(&presets, 0);
         click(&mut presets, 3, preset_y, ModulePointerButton::Right);
         assert_eq!(presets.presets.borrow().len(), 3);
-        assert!(presets.rename.is_none());
+        assert!(!presets.preset_list.is_renaming());
     }
 
     #[test]

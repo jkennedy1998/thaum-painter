@@ -13,7 +13,7 @@ Own the minimal boot/composition seam for standing up thaum-painter usage, wirin
 - low-level reusable helpers (owned by `tools/`)
 - background/async execution (owned by `workers/`)
 - renderer-internal boot, owned by `thaum-renderer/orchestration/`
-- UI module composition (deferred; see `context/roadmap.md`)
+- UI module behavior and preset models; orchestration only composes their live Painter callbacks and user-session handles
 
 ## children-encapsulations
 - `build-commands/`

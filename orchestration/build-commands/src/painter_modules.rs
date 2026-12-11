@@ -16,9 +16,18 @@ use thaum_renderer_domain::{
     list_available_typeface_ids, ActionBindingMap, CameraDepthLink, CameraLayersLink,
     CameraPerspectiveModule, CameraZoomLink, ControlsPanelModule, ControlsProfile,
     LayerVisualizerProfile, ModuleRect, ModuleRegistry, NumberFieldEdit, ParallaxProfile,
-    PersistedModuleUiState, PerspectiveProfile, RenderQualityProfile, UiCustomizationModule,
-    UiPalette,
+    PersistedCameraUiState, PersistedModuleUiState, PerspectiveProfile, RenderQualityProfile,
+    UiColorPreset, UiCustomizationModule, UiLayoutPreset, UiPalette,
 };
+
+/// Bridge between the renderer-generic UI panel and Painter's live camera /
+/// module registry. Painter refreshes `snapshot` each frame and drains an
+/// apply request itself, so the generic panel never borrows the registry.
+#[derive(Default)]
+pub(crate) struct UiLayoutPresetBridge {
+    pub snapshot: Option<UiLayoutPreset>,
+    pub pending_apply: Option<UiLayoutPreset>,
+}
 
 /// Registers every painter module and returns the registry. Shared handles
 /// are created by the caller so the event loop and the modules both hold
@@ -49,6 +58,9 @@ pub(crate) fn build_painter_modules(
     picker_breath: &Rc<std::cell::Cell<i32>>,
     drawing_space_background: &Rc<RefCell<Option<[u8; 3]>>>,
     display_profile: &Rc<RefCell<SharedDocumentDisplayProfile>>,
+    layout_presets: &Rc<RefCell<Vec<UiLayoutPreset>>>,
+    color_presets: &Rc<RefCell<Vec<UiColorPreset>>>,
+    layout_bridge: &Rc<RefCell<UiLayoutPresetBridge>>,
 ) -> ModuleRegistry {
     let mut modules = ModuleRegistry::new();
     modules.register(Box::new(
@@ -197,7 +209,7 @@ pub(crate) fn build_painter_modules(
     modules.register(Box::new(
         CameraPerspectiveModule::new(
             "painter_camera_perspective",
-            // Right column, below the UI-colors panel; tucks under the graphic
+            // Right column, below the UI panel; tucks under the graphic
             // picker's toggle region when that one is shown.
             ModuleRect {
                 x0: 46,
@@ -216,34 +228,56 @@ pub(crate) fn build_painter_modules(
         )
         // The shared responsive palette (J 2026-09-12): without this the panel
         // kept its own UiPalette::default() and read as the one off-palette
-        // module on screen — chrome and rows never followed UI COLORS.
+        // module on screen — chrome and rows never followed the shared UI palette.
         .with_palette(ui_palette.clone())
         .with_render_quality(render_quality_profile.clone()),
     ));
-    modules.register(Box::new(UiCustomizationModule::new(
-        "painter_ui_customization",
-        ModuleRect {
-            x0: 44,
-            y0: 2,
-            x1: 66,
-            y1: 12,
-        },
-        ui_palette.clone(),
-        {
-            let tool_state = tool_state.clone();
-            move || {
-                let rgb = tool_state.borrow().left_hand.color.preview_rgb();
-                [rgb.0, rgb.1, rgb.2]
-            }
-        },
-        {
-            let tool_state = tool_state.clone();
-            move || {
-                let rgb = tool_state.borrow().right_hand.color.preview_rgb();
-                [rgb.0, rgb.1, rgb.2]
-            }
-        },
-    )));
+    modules.register(Box::new(
+        UiCustomizationModule::new(
+            "painter_ui_customization",
+            ModuleRect {
+                x0: 44,
+                y0: 2,
+                x1: 70,
+                y1: 21,
+            },
+            ui_palette.clone(),
+            {
+                let tool_state = tool_state.clone();
+                move || {
+                    let rgb = tool_state.borrow().left_hand.color.preview_rgb();
+                    [rgb.0, rgb.1, rgb.2]
+                }
+            },
+            {
+                let tool_state = tool_state.clone();
+                move || {
+                    let rgb = tool_state.borrow().right_hand.color.preview_rgb();
+                    [rgb.0, rgb.1, rgb.2]
+                }
+            },
+        )
+        .with_preset_libraries(
+            layout_presets.clone(),
+            color_presets.clone(),
+            {
+                let layout_bridge = layout_bridge.clone();
+                move || {
+                    layout_bridge
+                        .borrow()
+                        .snapshot
+                        .clone()
+                        .expect("Painter publishes a UI layout snapshot before UI input")
+                }
+            },
+            {
+                let layout_bridge = layout_bridge.clone();
+                move |preset| {
+                    layout_bridge.borrow_mut().pending_apply = Some(preset.clone());
+                }
+            },
+        ),
+    ));
     modules.register(Box::new(
         DisplayProfileModule::new(
             "painter_display_profile",
@@ -307,9 +341,8 @@ pub(crate) fn build_painter_modules(
         },
     )));
     // Fresh-boot layout: when no user session state exists, every module
-    // starts at the tuned default layout. The same list is the reset target
-    // for the command bar's RESET LAYOUT button, so this stays the one
-    // default-layout source of truth.
+    // starts at the tuned default layout. Named layout presets will become
+    // the only user-facing layout switching surface.
     modules.apply_persisted_ui_state(&default_module_layout());
     modules
 }
@@ -317,12 +350,11 @@ pub(crate) fn build_painter_modules(
 /// The painter's default module layout: J's own layout from his live
 /// Windows build (captured from the persisting user-session state on
 /// 2026-12-11), so a fresh user boots into the balanced workspace J
-/// paints in and RESET LAYOUT returns to it. Rects are HUD-space;
+/// paints in. Rects are HUD-space;
 /// silence (seamless chrome) defaults to off; hidden flags match J's
 /// live panel visibility (color picker open beside the color block,
-/// material/session/ui-customization/display/controls closed). This
-/// list is also the reset target for the command bar's RESET LAYOUT
-/// button, so it stays the one default-layout source of truth.
+/// material/session/ui-customization/display/controls closed). It is a
+/// fresh-boot fallback, not a user-facing reset target.
 pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
     fn at(
         module_id: &str,
@@ -352,6 +384,139 @@ pub(crate) fn default_module_layout() -> Vec<PersistedModuleUiState> {
     ]
 }
 
+/// J-authored starter layouts captured from the supplied Painter session
+/// states. They belong to Painter because module ids and desired first-run
+/// views are application-specific, even though `UiLayoutPreset` is generic.
+pub(crate) fn starter_layout_presets() -> Vec<UiLayoutPreset> {
+    fn camera(
+        focus_target: [i32; 3],
+        visible_plane_radius: i32,
+        zoom: f32,
+        hud_pan_offset: [i32; 2],
+        layer_visualizer_mode: &str,
+    ) -> PersistedCameraUiState {
+        PersistedCameraUiState {
+            position: [0, 0, 0],
+            focus_target,
+            swing: "PosZ".to_string(),
+            roll: "Deg180".to_string(),
+            projection_mode: "Perspective".to_string(),
+            visible_plane_radius,
+            visible_plane_depth_offset: 0,
+            zoom,
+            hud_pan_offset,
+            perspective_scale_strength: 0.0,
+            perspective_position_strength: 0.0,
+            perspective_near_floor_fraction: 0.0,
+            parallax_enabled: false,
+            parallax_strength: 0.15,
+            layer_visualizer_mode: layer_visualizer_mode.to_string(),
+        }
+    }
+
+    fn modules(entries: &[(&str, [i32; 4], bool)]) -> Vec<PersistedModuleUiState> {
+        entries
+            .iter()
+            .map(|(id, [x0, y0, x1, y1], hidden)| {
+                PersistedModuleUiState::new(
+                    *id,
+                    ModuleRect {
+                        x0: *x0,
+                        y0: *y0,
+                        x1: *x1,
+                        y1: *y1,
+                    },
+                    false,
+                    *hidden,
+                )
+            })
+            .collect()
+    }
+
+    vec![
+        UiLayoutPreset::new(
+            "Grand",
+            camera([31, 8, 6], 26, 0.152_587_89, [12, 1], "Delta"),
+            modules(&[
+                ("painter_material_picker", [17, -1, 36, 13], true),
+                ("painter_session_panel", [38, -21, 62, -4], true),
+                ("painter_ui_customization", [37, 6, 62, 19], true),
+                ("painter_display_profile", [63, -6, 80, 2], true),
+                ("painter_hand_settings", [-93, -15, -65, 5], false),
+                ("painter_tool_presets", [-93, 20, -65, 30], false),
+                ("painter_layers_panel", [22, -28, 69, -8], false),
+                ("painter_graphic_picker", [40, -7, 69, 8], false),
+                ("painter_color_picker", [22, -7, 39, 8], false),
+                ("paint_canvas_bounds", [-64, -28, 21, 30], false),
+                ("painter_toolbox", [-93, 6, -82, 19], false),
+                ("painter_camera_perspective", [-81, 6, -65, 19], false),
+                ("painter_color_block", [22, 9, 69, 30], false),
+                ("painter_controls_panel", [-93, -28, -65, -16], false),
+            ]),
+        ),
+        UiLayoutPreset::new(
+            "Large",
+            camera([20, 2, 0], 24, 0.190_734_86, [10, 0], "On"),
+            modules(&[
+                ("painter_toolbox", [-68, 0, -42, 13], false),
+                ("painter_tool_presets", [-68, 14, -42, 24], false),
+                ("painter_color_picker", [8, -7, 23, 2], false),
+                ("painter_color_block", [24, 3, 52, 24], false),
+                ("painter_material_picker", [17, -1, 36, 13], true),
+                ("painter_graphic_picker", [8, 3, 23, 24], false),
+                ("painter_hand_settings", [-68, -21, -42, -1], false),
+                ("paint_canvas_bounds", [-41, -21, 7, 24], false),
+                ("painter_layers_panel", [8, -21, 52, -8], false),
+                ("painter_session_panel", [38, -21, 62, -4], true),
+                ("painter_camera_perspective", [24, -7, 52, 2], false),
+                ("painter_ui_customization", [37, 6, 62, 19], true),
+                ("painter_display_profile", [63, -6, 80, 2], true),
+                ("painter_controls_panel", [8, 14, 36, 34], true),
+            ]),
+        ),
+        UiLayoutPreset::new(
+            "Mid",
+            camera([48, -3, 6], 26, 0.238_418_58, [29, -10], "Delta"),
+            modules(&[
+                ("painter_toolbox", [-81, 6, -65, 19], false),
+                ("painter_tool_presets", [-81, 20, -65, 30], false),
+                ("painter_color_picker", [22, -7, 39, 8], true),
+                ("painter_material_picker", [17, -1, 36, 13], true),
+                ("painter_session_panel", [38, -21, 62, -4], true),
+                ("painter_camera_perspective", [-81, -5, -65, 5], false),
+                ("painter_ui_customization", [37, 6, 62, 19], true),
+                ("painter_display_profile", [63, -6, 80, 2], true),
+                ("painter_controls_panel", [-93, -28, -65, -16], true),
+                ("painter_layers_panel", [-23, 19, 21, 30], false),
+                ("painter_hand_settings", [-23, -5, 1, 18], false),
+                ("paint_canvas_bounds", [-64, -5, -24, 30], false),
+                ("painter_color_block", [2, 5, 21, 18], false),
+                ("painter_graphic_picker", [2, -5, 21, 4], false),
+            ]),
+        ),
+        UiLayoutPreset::new(
+            "Mini",
+            camera([52, -2, 6], 26, 0.298_023_22, [39, -5], "Delta"),
+            modules(&[
+                ("painter_color_picker", [22, -7, 39, 8], true),
+                ("painter_material_picker", [17, -1, 36, 13], true),
+                ("painter_session_panel", [38, -21, 62, -4], true),
+                ("painter_camera_perspective", [-81, -5, -65, 5], true),
+                ("painter_ui_customization", [37, 6, 62, 19], true),
+                ("painter_display_profile", [63, -6, 80, 2], true),
+                ("painter_controls_panel", [-93, -28, -65, -16], true),
+                ("painter_tool_presets", [-81, 9, -65, 21], false),
+                ("paint_canvas_bounds", [-64, 6, -34, 21], false),
+                ("painter_hand_settings", [-64, -6, -34, 5], false),
+                ("painter_toolbox", [-81, -6, -65, 8], false),
+                ("painter_graphic_picker", [-15, -6, 3, 9], false),
+                ("painter_color_block", [-33, -6, -16, 9], false),
+                ("painter_layers_panel", [-33, 10, 3, 21], false),
+            ]),
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn default_layout_starts_display_and_ui_colors_closed() {
+    fn default_layout_starts_display_and_ui_closed() {
         let layout = default_module_layout();
         for module_id in ["painter_display_profile", "painter_ui_customization"] {
             assert!(
@@ -381,5 +546,37 @@ mod tests {
                 "{module_id} starts closed"
             );
         }
+    }
+
+    #[test]
+    fn authored_starter_layouts_preserve_the_four_named_views() {
+        let presets = starter_layout_presets();
+        assert_eq!(
+            presets
+                .iter()
+                .map(|preset| preset.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Grand", "Large", "Mid", "Mini"]
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .map(|preset| preset.camera.zoom)
+                .collect::<Vec<_>>(),
+            vec![0.152_587_89, 0.190_734_86, 0.238_418_58, 0.298_023_22]
+        );
+        assert_eq!(
+            presets
+                .iter()
+                .map(|preset| preset
+                    .modules
+                    .iter()
+                    .filter(|module| !module.is_hidden)
+                    .count())
+                .collect::<Vec<_>>(),
+            vec![10, 9, 8, 7]
+        );
+        assert!(presets.iter().all(|preset| preset.modules.len() == 14
+            && preset.modules.iter().all(|module| !module.is_seamless)));
     }
 }

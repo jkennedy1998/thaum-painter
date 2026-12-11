@@ -15,7 +15,7 @@ Own the public build commands and entrypoint binary crate for thaum-painter. One
 - All cargo build output lives under `orchestration/builds/.cargo-cache/` (via repo-root `.cargo/config.toml`), never in the repo root and never nested inside other encapsulations.
 
 ## owns
-- the `thaum-painter-entrypoint` binary crate and its `main.rs`, including the passive command-bar release-status check and system-browser download-page action
+- the `thaum-painter-entrypoint` binary crate and its `main.rs`, including the passive command-bar release-status check, system-browser download-page action, and Painter-owned first-run UI preset composition
 - `build-all-environments` — build every (or selected) environment lane, never runs
 - `run-and-build-linux` — rebuild linux lane + boot the built exe
 - GitHub Actions workflows for remote Mac builds and public three-platform releases
@@ -50,7 +50,7 @@ Own the public build commands and entrypoint binary crate for thaum-painter. One
 - `thaum-painter/domain/modules/individuals/` (toolbox, paint-color-picker, paint-color-block, material-picker, graphic-picker, hand-settings)
 - `thaum-painter/workers/`
 - `thaum-renderer/orchestration/boot/`
-- `thaum-renderer/domain/`
+- `thaum-renderer/domain/` (UI preset models and UI module callbacks)
 - `thaum-renderer/orchestration/renderer-assets/` (copied into each lane at build time)
 
 ## exposed interfaces
@@ -76,6 +76,7 @@ Own the public build commands and entrypoint binary crate for thaum-painter. One
 ## notes
 - Environments: `linux` (host build), `windows` (cross `x86_64-pc-windows-gnu`, needs the mingw toolchain installed once), `mac` (built on GitHub `macos-latest`, Apple Silicon). `build-all-environments` validates that both painter and renderer are clean and exactly equal to their pushed `origin/main` commits before dispatching and downloading the Mac lane. On jobo it uses `tools/github/` with the canonical `GITHUB_TOKEN` runtime secret rather than persistent GitHub CLI credentials.
 - Runtime paths stay portable: `painter_root()` in `main.rs` resolves writes as `THAUM_PAINTER_ROOT` env → compiled repo root when on disk (dev runs keep the repo layout) → the exe's own folder. So the linux lane exe run on jobo still writes into the repo dev layout, and a lane sent to another machine is self-contained next to its exe.
+- Painter seeds Grand, Large, Mid, Mini plus Navy/Parchment exactly once into the renderer-owned user-session libraries. The UI module returns a captured/apply request through a short-lived bridge; the entrypoint alone applies a requested layout to its live camera and `ModuleRegistry`.
 - Asset resolution: `THAUM_RENDERER_ASSET_ROOT` env → `renderer-assets/` next to the exe → compiled repo path.
 - Temporary explicit display-profile boot seam: `THAUM_GLYPH_TYPEFACE_ID`, `THAUM_GLYPH_SPRITESET_ID`, `THAUM_GLYPH_CELL_WIDTH`, and `THAUM_GLYPH_CELL_HEIGHT` fill the matching renderer `BootConfig` fields. This makes system-installed typefaces testable before saved-file open applies `RenderSpace.display_profile` automatically.
 - Source-of-truth from J (2026-09-10): SAVE on a never-saved document triggers SAVE AS — the user always picks the location, so a file never lands somewhere unexpected. Quick save (no-dialog auto-named folders under painter-files) is retired. The typed-path terminal fallback keeps SAVE survivable where the native dialog stack fails (XDG portal backend failed instantly on jobo). `artifacts/painter-files/` remains the save/open dialogs' default start directory.

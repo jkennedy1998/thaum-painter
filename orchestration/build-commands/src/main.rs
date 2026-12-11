@@ -54,8 +54,8 @@ use thaum_renderer_domain::{
     CameraZoomLink, CellPoint, CommandBar, CommandBarButton, CommandBarClickOutcome, Composition,
     ControlActionRow, ControlsProfile, GlyphCellProfile, GlyphFontSet, ModulePointerButton,
     ModulePointerEvent, ModuleRect, ModuleRegistry, PersistedRendererUiSessionState, RawInput,
-    RenderQualityProfile, TooltipState, TypingMode, TypingRoute, UiColorRole, UiPalette,
-    MAX_VISIBLE_PLANE_RADIUS,
+    RenderQualityProfile, TooltipState, TypingMode, TypingRoute, UiColorPreset, UiColorRole,
+    UiLayoutPreset, UiPalette, MAX_VISIBLE_PLANE_RADIUS,
 };
 use winit::keyboard::KeyCode;
 
@@ -1444,7 +1444,7 @@ fn file_menu_buttons() -> Vec<CommandBarButton> {
 }
 
 fn module_menu_buttons(modules: &ModuleRegistry) -> Vec<CommandBarButton> {
-    let mut buttons: Vec<CommandBarButton> = [
+    let buttons: Vec<CommandBarButton> = [
         ("paint_canvas_bounds", "DRAWING SPACE"),
         ("painter_toolbox", "TOOLS"),
         ("painter_color_picker", "COLOR PICKER"),
@@ -1455,7 +1455,7 @@ fn module_menu_buttons(modules: &ModuleRegistry) -> Vec<CommandBarButton> {
         ("painter_hand_settings", "PROPS"),
         ("painter_camera_perspective", "PERSPECTIVE"),
         ("painter_controls_panel", "CONTROLS"),
-        ("painter_ui_customization", "UI COLORS"),
+        ("painter_ui_customization", "UI"),
         ("painter_session_panel", "SESSION"),
     ]
     .into_iter()
@@ -1468,7 +1468,6 @@ fn module_menu_buttons(modules: &ModuleRegistry) -> Vec<CommandBarButton> {
         CommandBarButton::new(format!("module:{module_id}"), format!("{prefix} {label}"))
     })
     .collect();
-    buttons.push(CommandBarButton::new("layout:reset", "RESET LAYOUT"));
     buttons
 }
 
@@ -1581,13 +1580,6 @@ fn handle_command_bar_button(
         if let Some(hidden) = modules.is_hidden(module_id) {
             modules.set_hidden(module_id, !hidden);
         }
-        return Ok(None);
-    }
-    if button_id == "layout:reset" {
-        // Reset layout: every live module returns to the shared default
-        // layout — default rect, silence (seamless) off, open. Camera is
-        // intentionally untouched.
-        modules.apply_persisted_ui_state(&painter_modules::default_module_layout());
         return Ok(None);
     }
     let file_root = painter_file_root();
@@ -1737,19 +1729,23 @@ fn build_user_session_state(
     selection_mode: SelectionMode,
     tool_state: &ToolState,
     tool_presets: &[ToolPreset],
+    layout_presets: &[UiLayoutPreset],
+    color_presets: &[UiColorPreset],
+    preset_library_initialized: bool,
     controls_profile: &ControlsProfile,
     session_display_name: Option<&str>,
 ) -> PainterUserSessionState {
+    let mut renderer =
+        PersistedRendererUiSessionState::new(camera, modules.persisted_ui_state(), ui_palette);
+    renderer.layout_presets = layout_presets.to_vec();
+    renderer.color_presets = color_presets.to_vec();
+    renderer.preset_library_initialized = preset_library_initialized;
     PainterUserSessionState {
         schema_version: 1,
         app_id: "thaum-painter".to_string(),
         user_id: user_id.to_string(),
         workspace_id: "default-workspace".to_string(),
-        renderer: PersistedRendererUiSessionState::new(
-            camera,
-            modules.persisted_ui_state(),
-            ui_palette,
-        ),
+        renderer,
         painter: PersistedPainterUiState::from_runtime(
             drawing_space_wheel_mode,
             selection_mode,
@@ -1843,6 +1839,40 @@ mod tests {
             group.world_point_for(thaum_renderer_domain::CellPoint { x: 1, y: 1, z: 0 }),
             thaum_renderer_domain::WorldPoint { x: 6, y: 5, z: 2 }
         );
+    }
+
+    #[test]
+    fn user_session_builder_persists_independent_ui_preset_libraries() {
+        let palette = UiPalette::default();
+        let layouts = vec![UiLayoutPreset::capture(
+            "layout",
+            thaum_renderer_domain::Camera::default(),
+            Vec::new(),
+        )];
+        let colors = vec![UiColorPreset::parchment()];
+        let state = build_user_session_state(
+            "u",
+            thaum_renderer_domain::Camera::default(),
+            &ModuleRegistry::new(),
+            &palette,
+            &CommandBar::new("bar", palette.clone()),
+            None,
+            0,
+            100,
+            DrawingSpaceWheelMode::Pan,
+            SelectionMode::Replace,
+            &ToolState::default(),
+            &[],
+            &layouts,
+            &colors,
+            true,
+            &ControlsProfile::new(),
+            None,
+        );
+
+        assert_eq!(state.renderer.layout_presets, layouts);
+        assert_eq!(state.renderer.color_presets, colors);
+        assert!(state.renderer.preset_library_initialized);
     }
 
     #[test]
@@ -2933,6 +2963,35 @@ fn main() -> Result<()> {
     let camera_zoom_link = CameraZoomLink::new();
 
     let ui_palette = UiPalette::default();
+    // Layouts and colors are renderer-owned but Painter owns the first-run
+    // Grand/Large/Mid/Mini capture library. The marker distinguishes a
+    // genuinely fresh/legacy session from a user who intentionally deleted
+    // every entry.
+    let layout_presets = Rc::new(RefCell::new(
+        persisted_session
+            .as_ref()
+            .map(|session| session.renderer.layout_presets.clone())
+            .unwrap_or_default(),
+    ));
+    let color_presets = Rc::new(RefCell::new(
+        persisted_session
+            .as_ref()
+            .map(|session| session.renderer.color_presets.clone())
+            .unwrap_or_default(),
+    ));
+    let preset_library_initialized = Rc::new(std::cell::Cell::new(
+        persisted_session
+            .as_ref()
+            .is_some_and(|session| session.renderer.preset_library_initialized),
+    ));
+    if !preset_library_initialized.get() {
+        *layout_presets.borrow_mut() = painter_modules::starter_layout_presets();
+        *color_presets.borrow_mut() = vec![UiColorPreset::navy(), UiColorPreset::parchment()];
+        preset_library_initialized.set(true);
+    }
+    let layout_bridge = Rc::new(RefCell::new(
+        painter_modules::UiLayoutPresetBridge::default(),
+    ));
     // Per-user controls profile (overrides only), restored from the saved
     // session. Effective bindings are the declared defaults merged with it;
     // live dispatch and the controls panel both resolve through this map.
@@ -3043,6 +3102,9 @@ fn main() -> Result<()> {
         &picker_breath,
         &drawing_space_background,
         &display_profile,
+        &layout_presets,
+        &color_presets,
+        &layout_bridge,
     );
 
     if let Some(session) = &persisted_session {
@@ -3050,6 +3112,11 @@ fn main() -> Result<()> {
         modules.apply_persisted_ui_state(&session.renderer.modules);
     }
     sync_window_background(&mut state, &ui_palette);
+    layout_bridge.borrow_mut().snapshot = Some(UiLayoutPreset::capture(
+        "current layout",
+        state.camera,
+        modules.persisted_ui_state(),
+    ));
 
     let mut left_pointer_was_down = false;
     let mut right_pointer_was_down = false;
@@ -3155,6 +3222,13 @@ fn main() -> Result<()> {
     let mut composition_revision: u64 = 0;
 
     run_renderer_window_with_state_frame_provider(state, move |state, frame| {
+        // Publish the exact live state before this frame's pointer input so a
+        // UI-panel SAVE captures the current camera and singleton modules.
+        layout_bridge.borrow_mut().snapshot = Some(UiLayoutPreset::capture(
+            "current layout",
+            state.camera,
+            modules.persisted_ui_state(),
+        ));
         // File-truth palette write-through: the palette module edits the live
         // tool-state palette; every frame mirrors it onto the document so any
         // save path (autosave, file:save, save-as, session force-save)
@@ -4600,6 +4674,14 @@ fn main() -> Result<()> {
         let tooltip_frame = tooltip_state.tick(hover_hotspot.as_ref(), tooltip_dt);
         tooltip_needs_frame = tooltip_frame.dirty;
 
+        if let Some(preset) = layout_bridge.borrow_mut().pending_apply.take() {
+            preset.camera.apply_to_runtime(&mut state.camera);
+            *camera_perspective_profile.borrow_mut() = state.camera.perspective;
+            *camera_parallax_profile.borrow_mut() = state.camera.parallax;
+            *camera_layer_visualizer_profile.borrow_mut() = state.camera.layer_visualizer;
+            modules.apply_persisted_ui_state(&preset.modules);
+            session_dirty = true;
+        }
         modules.remove_closed_modules();
 
         let session_state = build_user_session_state(
@@ -4615,6 +4697,9 @@ fn main() -> Result<()> {
             selection.borrow().mode(),
             &tool_state.borrow(),
             &tool_presets.borrow(),
+            &layout_presets.borrow(),
+            &color_presets.borrow(),
+            preset_library_initialized.get(),
             &controls_profile.borrow(),
             Some(session_identity.display_name.as_str()),
         );

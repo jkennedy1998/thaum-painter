@@ -6,7 +6,7 @@ Own the machine-local user session state that survives app restarts on one machi
 ## owns
 - the `PainterUserSessionState` shape and its `schema_version`
 - per-user state file naming and path resolution under the artifacts root
-- load/save/round-trip semantics for machine-local user session state, including per-tool per-hand brush sizes and Detailer’s per-hand add/erase, multi-weight, and color modes with legacy defaults
+- load/save/round-trip semantics for machine-local user session state, including renderer-owned named layout/color libraries, per-tool per-hand brush sizes, and Detailer’s per-hand add/erase, multi-weight, and color modes with legacy defaults
 - fresh-session camera defaults
 
 ## does not own
@@ -22,12 +22,10 @@ Own the machine-local user session state that survives app restarts on one machi
 ## contents
 - `contract.md`
   - user-state contract
-- `user-session-state/user_session_state.rs`
-  - rust shapes and load/save helpers for machine-local user session state
 
 ## dependencies
 - `thaum-painter/domain/` (painter-session state shapes, tool-state)
-- `thaum-renderer-domain` (persisted renderer UI session state shapes)
+- `thaum-renderer/domain/persistence/ui-session-state/` (`PersistedRendererUiSessionState`)
 
 ## exposed interfaces
 ### painter_session_state_path — resolve one user's machine-local session-state file path
@@ -61,7 +59,9 @@ via: rust fn
 - none
 
 ## tests
-- none yet — shapes are exercised indirectly through `orchestration/build-commands` round-trip use
+- `user-session-state/` inline tests
+  - light
+  - validates local user-session compatibility and renderer layout/color library round trips
 
 ## data
 - none
