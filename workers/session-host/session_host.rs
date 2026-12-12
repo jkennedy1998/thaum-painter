@@ -30,10 +30,11 @@ const DUPLICATE_REJOIN_EVICT_AFTER: Duration = Duration::from_secs(5);
 use thaum_painter_domain::storage::{SharedDocumentActionRecord, SharedDocumentFile};
 
 /// Bumped on any wire-shape change; a `Hello` with a mismatched version is
-/// denied so old clients fail loudly instead of corrupting sessions. v3:
-/// `StructureSet` records join the log — a v2 peer would fail to deserialize
-/// them (unknown action variant) and silently lose every structure edit.
-pub const SESSION_PROTOCOL_VERSION: u32 = 3;
+/// denied so old clients fail loudly instead of corrupting sessions. v4:
+/// `Welcome` carries the complete pre-join history in one frame, so a join or
+/// rejoin applies it atomically instead of visibly drawing the undo log one
+/// record at a time.
+pub const SESSION_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUser {
@@ -75,11 +76,13 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum HostMessage {
-    /// Fresh copy of the document + how many records predate the joiner. The
-    /// joiner resets its runtime from the snapshot, then applies live records.
+    /// Fresh document structure plus the whole pre-join history. The history
+    /// is deliberately one wire message: a reconnect must rebuild its runtime
+    /// in one sync, never visibly replay its undo history record by record.
     Welcome {
         snapshot: SharedDocumentFile,
         log_length: u64,
+        history: Vec<SharedDocumentActionRecord>,
         roster: Vec<SessionUser>,
     },
     Record {
@@ -284,21 +287,19 @@ impl SessionHost {
                 });
                 self.cursors.insert(user.user_id.clone(), None);
                 self.last_seen.insert(user.user_id.clone(), Instant::now());
+                // The snapshot holds document structure only. Bundle every
+                // pre-join action into Welcome so the client inserts the whole
+                // replay before its reader starts; a long history then lands
+                // in one frame rather than visibly stepping through undo.
                 self.queue_to(
                     &user.user_id,
                     HostMessage::Welcome {
                         snapshot,
                         log_length,
+                        history: self.records.clone(),
                         roster: self.roster(),
                     },
                 );
-                // Full-log replay: the joiner's snapshot is the document as of
-                // host-log start, so it applies every historical record from
-                // cursor 0 (Figma's fresh-copy-plus-replay convergence).
-                let history: Vec<SharedDocumentActionRecord> = self.records.clone();
-                for record in history {
-                    self.queue_to(&user.user_id, HostMessage::Record { record });
-                }
                 self.broadcast_others(
                     &user.user_id,
                     HostMessage::Roster {
@@ -562,10 +563,12 @@ mod tests {
             HostMessage::Welcome {
                 snapshot,
                 log_length,
+                history,
                 roster,
             } => {
                 assert_eq!(snapshot.document_id, snapshot_document().document_id);
                 assert_eq!(*log_length, 0);
+                assert!(history.is_empty());
                 assert_eq!(roster.len(), 2);
             }
             other => panic!("expected welcome, got {other:?}"),
@@ -578,6 +581,31 @@ mod tests {
                 users: host.roster()
             }]
         );
+    }
+
+    #[test]
+    fn join_bundles_prejoin_history_inside_welcome() {
+        let mut host = host();
+        host.apply_local_record(stroke("before-1", "host", 0));
+        host.apply_local_record(stroke("before-2", "host", 1));
+
+        hello(&mut host, "alice");
+        let outgoing = host.take_outgoing("alice");
+        assert_eq!(outgoing.len(), 1, "history must not trickle as records");
+        match &outgoing[0] {
+            HostMessage::Welcome {
+                log_length,
+                history,
+                ..
+            } => {
+                assert_eq!(*log_length, 2);
+                assert_eq!(
+                    history.iter().map(|record| record.action_id.as_str()).collect::<Vec<_>>(),
+                    vec!["before-1", "before-2"]
+                );
+            }
+            other => panic!("expected bundled welcome, got {other:?}"),
+        }
     }
 
     #[test]

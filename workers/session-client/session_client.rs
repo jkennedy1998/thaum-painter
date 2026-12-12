@@ -6,9 +6,9 @@
 //! `Welcome` snapshot, applies foreign records in host-arrival order, skips
 //! its own (already applied locally at publish). Join is Figma's fresh-copy
 //! model: `connect` returns the host's snapshot for the caller to build its
-//! runtime from, and every arriving record is applied on top — the client
-//! replays the full log, so a reconnect with the same `user_id` converges
-//! without any delta catch-up.
+//! runtime from, then seeds its inbound queue with Welcome's complete history
+//! before the reader starts. A reconnect therefore converges without delta
+//! catch-up or a visible multi-frame replay.
 //!
 //! Transport is the same NDJSON wire as the host: one `ClientMessage` per
 //! line out, one `HostMessage` per line in. The `Hello` handshake happens
@@ -61,8 +61,8 @@ impl std::error::Error for SessionClientError {}
 pub struct SessionClient {
     pub user_id: String,
     /// Read cursor into the host's log: how many records this client has
-    /// received and applied. Starts at 0 — joiners replay the full log onto
-    /// the snapshot, so pre-join edits converge too.
+    /// received and applied. Starts at 0 — Welcome preloads the full log onto
+    /// the inbound queue, so pre-join edits converge in the first sync.
     consumed_count: u64,
     /// How many records the host log held at `Welcome`. Records up to this
     /// count are the initial replay; own records inside it apply onto the
@@ -131,14 +131,15 @@ impl SessionClient {
             stream.flush()?;
         }
 
-        let (snapshot, log_length, roster) = loop {
+        let (snapshot, log_length, history, roster) = loop {
             let message: HostMessage = read_message(&mut reader)?;
             match message {
                 HostMessage::Welcome {
                     snapshot,
                     log_length,
+                    history,
                     roster,
-                } => break (snapshot, log_length, roster),
+                } => break (snapshot, log_length, history, roster),
                 HostMessage::Denied { reason } => {
                     let _ = stream.shutdown(Shutdown::Both);
                     debug_log::warn("session", &format!("join denied by host: {reason}"));
@@ -153,7 +154,15 @@ impl SessionClient {
         let connected = Arc::new(AtomicBool::new(true));
         let ended = Arc::new(AtomicBool::new(false));
         let writer_broken = Arc::new(AtomicBool::new(false));
-        let inbound: Arc<Mutex<VecDeque<HostMessage>>> = Arc::new(Mutex::new(VecDeque::new()));
+        // History arrives inside one Welcome frame. Put it in the inbound
+        // queue before the reader starts, preserving host order while making
+        // the first sync apply the complete replay atomically.
+        let inbound: Arc<Mutex<VecDeque<HostMessage>>> = Arc::new(Mutex::new(
+            history
+                .into_iter()
+                .map(|record| HostMessage::Record { record })
+                .collect(),
+        ));
 
         // Reader thread: wire -> inbound queue. It takes over the handshake's
         // BufReader itself — a fresh reader could lose lines the handshake
@@ -235,7 +244,8 @@ impl SessionClient {
         debug_log::info(
             "session",
             &format!(
-                "joined {address}: log_length={log_length} roster={} as {}",
+                "joined {address}: log_length={log_length} replay={} roster={} as {}",
+                inbound.lock().expect("inbound lock").len(),
                 roster.len(),
                 user.user_id
             ),
@@ -617,9 +627,10 @@ mod tests {
         let record = alice.stroke("a-2", CellPoint { x: 1, y: 0, z: 0 }, (0, 9, 0));
         alice.publish(record);
 
-        // Carol joins after two strokes: snapshot plus full-log replay.
+        // Carol's Welcome bundled both prior records, so the very first sync
+        // rebuilds the complete history without a visible multi-frame replay.
         let mut carol = TestPeer::connect(server.port, "carol");
-        assert_eq!(carol.sync_for(2), 2);
+        assert_eq!(carol.sync(), 2);
         assert_eq!(carol.canvas_len(), 2);
         assert_eq!(carol.client.consumed_count(), 2);
 

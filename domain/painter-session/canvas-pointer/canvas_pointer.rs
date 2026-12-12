@@ -2165,6 +2165,77 @@ mod tests {
         assert_eq!(session.action_counter, 1);
     }
 
+    /// Regression for multiplayer reports: a cell authored by lasso must
+    /// remain a real glyph seed for the Detailer, never degrade into the
+    /// blank/clear comparison tile between the lasso commit and the next
+    /// tool press.
+    #[test]
+    fn detailer_seeds_and_edits_a_cell_just_authored_by_lasso() {
+        let mut session = Session::new();
+        {
+            let tool_state = session.tool_state.get_mut();
+            tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Lasso);
+            tool_state.set_graphic_for_hand(PaintHand::Left, CellGraphic::Glyph('o'));
+        }
+        let mut strokes = CanvasPointerStrokes::new();
+        let bounds = canvas_bounds();
+        for position in [point(0, 0), point(2, 0), point(2, 2), point(0, 2)] {
+            if strokes.lasso().is_none() {
+                strokes.begin_press(
+                    &mut session.ctx(),
+                    PaintHand::Left,
+                    position,
+                    bounds,
+                    flat_view(),
+                    0,
+                );
+            } else {
+                strokes.continue_drag(
+                    &mut session.ctx(),
+                    PaintHand::Left,
+                    position,
+                    bounds,
+                    flat_view(),
+                );
+            }
+        }
+        assert!(strokes
+            .finish_pointer_stroke(&mut session.ctx(), flat_view(), 0, false)
+            .is_empty());
+        assert_eq!(
+            session.canvas.get(&point(1, 1)).map(|cell| &cell.graphic),
+            Some(&CellGraphic::Glyph('o'))
+        );
+
+        session
+            .tool_state
+            .get_mut()
+            .set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(1, 1),
+            bounds,
+            flat_view(),
+            0,
+        );
+        assert!(detailer.borrow().is_active(), "lasso glyph seeded Detailer");
+        draw_sweep(
+            &mut strokes,
+            &mut session.detailer_ctx(&fade, &detailer),
+            &sweep_in_cell(point(1, 1), &CENTER_SWEEP),
+        );
+        assert_eq!(
+            detailer
+                .borrow()
+                .pending_at(&point(1, 1))
+                .map(|(glyph, _, _)| glyph),
+            Some('#')
+        );
+    }
+
     #[test]
     fn drags_from_the_other_hand_do_not_extend_the_stroke() {
         let mut session = Session::new();

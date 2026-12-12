@@ -9,7 +9,7 @@ Own the host-authoritative core and LAN transport for multiplayer painting sessi
 - the connection roster and duplicate/mismatched-identity denial
 - host-local edits: `apply_local_record` enters the host user's records into the log and broadcasts (the host user is not a connection)
 - the presence side-channel (cursors only in v1) — presence never enters the record log
-- the `Welcome` join flow: fresh document snapshot, then the full historical record log replayed to the joiner, then live records (Figma's fresh-copy model; rejoin = fresh snapshot + replay, no delta catch-up). The snapshot source must capture the document as of server start (the log starts empty then)
+- the `Welcome` join flow: fresh document snapshot plus the complete pre-join record history in one message, then live records (Figma's fresh-copy model; rejoin = fresh snapshot + atomic replay, no delta catch-up or visible history walk). The snapshot source must capture the document as of server start (the log starts empty then)
 - TCP + NDJSON transport (thread-per-connection, dedicated writer tasks, a 10ms outbound pump so host-local publishes reach clients, disconnect → roster broadcast, log untouched)
 
 ## does not own
@@ -42,7 +42,7 @@ Own the host-authoritative core and LAN transport for multiplayer painting sessi
 - none (runtime-only)
 
 ## tests
-- `session_host.rs` inline tests (10): welcome/roster join flow, arrival-order log with others-only broadcast, presence never logged, version/duplicate/not-joined/identity denials, missing snapshot source denial, disconnect semantics, ping/pong, JSON round-trip
+- `session_host.rs` inline tests (11): welcome/roster join flow, bundled pre-join history, arrival-order log with others-only broadcast, presence never logged, version/duplicate/not-joined/identity denials, missing snapshot source denial, disconnect semantics, ping/pong, JSON round-trip
 - `tcp.rs` socket tests (2): two real clients converge through sockets (welcome, roster, record relay, presence relay, duplicate denial), disconnect shrinks the roster for survivors
 
 ## data
@@ -50,7 +50,7 @@ Own the host-authoritative core and LAN transport for multiplayer painting sessi
 
 ## notes
 - Wire-ordering caveat: a connection registers its outbound sender BEFORE its `Hello` is handled — otherwise another connection's drain (or the pump) can route freshly queued messages to an unregistered sender and silently drop them. Caught by the late-join replay test.
-- Client handshake reads the wire through one `BufReader` that the reader thread then inherits; a fresh reader after the handshake loses lines buffered past `Welcome`.
+- Client handshake reads the wire through one `BufReader` that the reader thread then inherits; a fresh reader after the handshake loses live lines buffered past `Welcome`. The complete historical replay now travels inside `Welcome` and is queued before that reader starts.
 - Source-of-truth from J (2026-09-05): open permissions — every user can do every normal file interaction (layers, property blocks, menus). The transport is variant-agnostic so this needs no host-side restriction, ever.
 - Source-of-truth from J: host owns all saves in session mode for now; connector users hold the document in memory only. May be revisited later.
 - Wire format: newline-delimited JSON, one `ClientMessage` per line in, one `HostMessage` per line out. A garbage line fails the connection loudly rather than guessing.

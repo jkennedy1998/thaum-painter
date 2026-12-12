@@ -41,5 +41,5 @@ The entrypoint-facing seam over the host/client pair. The owning painter app hol
 - `host_and_client_converge_through_the_unified_seam` — real sockets, both directions through the one seam shape the entrypoint uses
 
 ## notes
-- Convergence model (Figma's): the host snapshot source must capture the document as of server start (the host log starts empty then); joiners rebuild via fresh snapshot + full-log replay (`Welcome` + every historical `Record`, cursor from 0). Structure edits that still bypass the record log are not replayed — closed by the `domain/file/storage/` structure-record slice.
+- Convergence model (Figma's): the host snapshot source must capture the document as of server start (the host log starts empty then); joiners rebuild via fresh snapshot + complete-history replay bundled in `Welcome` (cursor from 0, drained in one sync). Structure edits that still bypass the record log are not replayed — closed by the `domain/file/storage/` structure-record slice.
 - The entrypoint publishes by frame-end catch-up: anything that appended to `runtime.actions` since last frame goes out in order (strokes, revert records, selection) — no per-call-site wiring.

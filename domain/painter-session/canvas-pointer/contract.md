@@ -91,7 +91,7 @@ effects: none — reads state only, never commits
 ## tests
 - `canvas_pointer`
   - light
-  - validates press/drag/release dispatch per hand: lasso bound + fill parity, selection stroke begin, text typing handoff, other-hand drag isolation, cancel semantics, one-commit-per-stroke release, and overlay groups following in-progress strokes
+  - validates press/drag/release dispatch per hand: lasso bound + fill parity, a lasso-authored glyph seeding Detailer (not the blank comparison tile), selection stroke begin, text typing handoff, other-hand drag isolation, cancel semantics, one-commit-per-stroke release, and overlay groups following in-progress strokes
 
 ## notes
 - This seam exists because the entrypoint carried two near-identical copies of the press/drag/release dispatch (one per hand) and the copies drifted; new tools implement behavior in `tool-state` (or their own session module) and surface here only through the existing dispatch rules.
