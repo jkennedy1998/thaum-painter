@@ -1773,7 +1773,9 @@ impl CanvasPointerStrokes {
         // cell stages together into a single CellPatchSet record. Each cell
         // clones its authored cell before changing only its graphic,
         // preserving color, weight, shaders, and facing exactly; an empty
-        // cell is authored fresh from the committing hand's color and weight.
+        // cell (absent or a legacy authored blank) is authored fresh from the
+        // committing hand's color and weight. A resolved blank removes the
+        // cell through the shared empty-cell write rule.
         let commits = ctx
             .detailer_session
             .map(|session| session.borrow_mut().take_pending_commits())
@@ -1786,14 +1788,15 @@ impl CanvasPointerStrokes {
                 // Color changes only when its resolved additive blend carries
                 // a value; an empty cell is still authored from the acting
                 // hand's color and weight.
-                if ctx.canvas.get(&commit.position).is_some_and(|cell| {
+                let existing = brush::effective_cell(ctx.canvas.get(&commit.position));
+                if existing.is_some_and(|cell| {
                     cell.graphic == CellGraphic::Glyph(commit.graphic)
                         && cell.weight_index == commit.weight.as_index() as i64
                         && commit.color.is_none()
                 }) {
                     continue;
                 }
-                let mut cell = match ctx.canvas.get(&commit.position).cloned() {
+                let mut cell = match existing.cloned() {
                     Some(cell) => cell,
                     None => {
                         let hand_state = ctx.tool_state.borrow().hand_state(commit.hand);
@@ -1815,7 +1818,8 @@ impl CanvasPointerStrokes {
                 if let Some([red, green, blue]) = commit.color {
                     cell.color = PaintColor::flat_rgb(red, green, blue);
                 }
-                changes.push((commit.position, Some(cell)));
+                let change = (!brush::is_blank_cell(&cell)).then_some(cell);
+                changes.push((commit.position, change));
             }
             if changes.is_empty() {
                 // A resolve that landed back on each cell's own authored
@@ -3998,10 +4002,58 @@ mod tests {
         );
         assert!(errors.is_empty());
 
-        let painted = session.canvas.get(&point(0, 0)).unwrap();
-        assert_eq!(painted.graphic, CellGraphic::Glyph(' '));
-        assert_eq!(painted.color, PaintColor::FlatRgb(10, 20, 30));
+        assert!(
+            session.canvas.get(&point(0, 0)).is_none(),
+            "a fully erased Detailer cell must use the shared empty-cell write seam"
+        );
         assert!(tile_alpha_sum(&fade, ' ') < alpha_before);
+    }
+
+    /// A persisted blank is logically empty. Detailer must therefore author
+    /// over it exactly as it would over an absent cell, rather than preserving
+    /// stale blank-cell appearance metadata in the resulting shared patch.
+    #[test]
+    fn detailer_add_on_legacy_blank_authors_a_fresh_hand_cell() {
+        let mut session = Session::new();
+        {
+            let tool_state = session.tool_state.get_mut();
+            tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Detailer);
+            tool_state.set_color_for_hand(PaintHand::Left, PaintColor::flat_rgb(200, 150, 100));
+        }
+        session.canvas.insert(
+            point(0, 0),
+            authored_glyph_cell(' ', PaintColor::flat_rgb(10, 20, 30)),
+        );
+        let fade = ShapeFade::build(&DetailerFadeTiles);
+        let detailer = Rc::new(RefCell::new(DetailerSession::default()));
+        let mut strokes = CanvasPointerStrokes::new();
+        strokes.begin_press(
+            &mut session.detailer_ctx(&fade, &detailer),
+            PaintHand::Left,
+            point(0, 0),
+            canvas_bounds(),
+            flat_view(),
+            0,
+        );
+        draw_sweep(
+            &mut strokes,
+            &mut session.detailer_ctx(&fade, &detailer),
+            &sweep_in_cell(point(0, 0), &full_sweep()),
+        );
+        strokes
+            .finish_detailer_for_hand(&mut session.detailer_ctx(&fade, &detailer), PaintHand::Left);
+        assert!(strokes
+            .finish_pointer_stroke(
+                &mut session.detailer_ctx(&fade, &detailer),
+                flat_view(),
+                0,
+                false,
+            )
+            .is_empty());
+
+        let painted = session.canvas.get(&point(0, 0)).unwrap();
+        assert_eq!(painted.graphic, CellGraphic::Glyph('#'));
+        assert_eq!(painted.color, PaintColor::flat_rgb(200, 150, 100));
     }
 
     #[test]
