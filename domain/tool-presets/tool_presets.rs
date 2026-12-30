@@ -345,7 +345,8 @@ impl ToolPreset {
 /// build's saved session state (2026-12-11) — the set he tuned by hand and
 /// asked to ship instead of the originals:
 ///
-/// 1. "PAINTING" — left Detailer add, right Detailer erase (mode only).
+/// 1. "PAINTING" — left Detailer add, right Detailer erase, both on the
+///    image target (mode + target only).
 /// 2. "PICK-CELL ART" — left brush, right picker with select-opposite,
 ///    carrying J's full hand snapshot (color/glyph/weight/size/target).
 /// 3. "SELECT AND MOVE" — left lasso with `target: "selection"`, right
@@ -366,13 +367,15 @@ const STARTER_PRESETS_JSON: &str = r#"[
     "left": {
       "tool": "detailer",
       "fields": {
-        "detailer_mode": "add"
+        "detailer_mode": "add",
+        "target": "image"
       }
     },
     "right": {
       "tool": "detailer",
       "fields": {
-        "detailer_mode": "erase"
+        "detailer_mode": "erase",
+        "target": "image"
       }
     }
   },
@@ -382,12 +385,6 @@ const STARTER_PRESETS_JSON: &str = r#"[
       "tool": "brush",
       "fields": {
         "brush_size": 1,
-        "color": {
-          "blue": 188,
-          "green": 55,
-          "kind": "flat-rgb",
-          "red": 127
-        },
         "detailer_indexed_color": true,
         "detailer_mode": "add",
         "detailer_multi_weight": true,
@@ -459,12 +456,6 @@ const STARTER_PRESETS_JSON: &str = r#"[
       "tool": "lasso",
       "fields": {
         "brush_size": 1,
-        "color": {
-          "blue": 188,
-          "green": 55,
-          "kind": "flat-rgb",
-          "red": 127
-        },
         "detailer_indexed_color": true,
         "detailer_mode": "add",
         "detailer_multi_weight": true,
@@ -738,17 +729,25 @@ mod tests {
         let starters = starter_presets();
         assert_eq!(starters.len(), 3);
         // Mode 1 (J's "PAINTING"): both Detailer, with only the add/erase
-        // direction captured — applying it never stomps hand appearance.
+        // direction and the image target captured — applying it never
+        // stomps hand appearance, and a leftover selection target from
+        // SELECT AND MOVE is reset to the image.
         assert_eq!(starters[0].name, "PAINTING");
         assert_eq!(starters[0].left.tool, "detailer");
         assert_eq!(starters[0].right.tool, "detailer");
         assert_eq!(
             starters[0].left.fields,
-            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("add"),)])
+            BTreeMap::from([
+                ("detailer_mode".to_string(), serde_json::json!("add")),
+                ("target".to_string(), serde_json::json!("image")),
+            ])
         );
         assert_eq!(
             starters[0].right.fields,
-            BTreeMap::from([("detailer_mode".to_string(), serde_json::json!("erase"),)])
+            BTreeMap::from([
+                ("detailer_mode".to_string(), serde_json::json!("erase")),
+                ("target".to_string(), serde_json::json!("image")),
+            ])
         );
         // Mode 2 (J's "PICK-CELL ART"): left brush, right picker with
         // select-opposite, both carrying J's full hand snapshot.
@@ -809,17 +808,24 @@ mod tests {
     fn apply_lands_the_picker_select_opposite_toggle_on_the_right_hand() {
         let starters = starter_presets();
         let mut tool_state = ToolState::default();
+        // Seed a distinctive hand color: the left halves carry no `color`
+        // field, so applying must leave the hand's current color untouched
+        // instead of stomping it with the starter's saved purple.
+        tool_state.set_color_for_hand(
+            PaintHand::Left,
+            crate::paint_color::PaintColor::flat_rgb(12, 34, 56),
+        );
         starters[1].apply_to_runtime(&mut tool_state);
         let right = tool_state.hand_state(PaintHand::Right);
         assert!(right.pick_opposite_hand);
         assert_eq!(tool_state.right_tool, PaintTool::Picker);
-        // PICK-CELL ART carries J's full left-hand snapshot, so the left
-        // brush lands on his saved color/glyph/weight, not the defaults.
+        // PICK-CELL ART still carries the left-hand glyph/weight snapshot,
+        // but no color: the seeded color survives the apply.
         let left = tool_state.hand_state(PaintHand::Left);
         assert_eq!(left.graphic, CellGraphic::Glyph('\u{1f49b}'));
         assert_eq!(
             left.color,
-            crate::paint_color::PaintColor::flat_rgb(127, 55, 188)
+            crate::paint_color::PaintColor::flat_rgb(12, 34, 56)
         );
         assert_eq!(left.weight_index, 1);
         assert_eq!(tool_state.left_tool, PaintTool::Brush);
@@ -839,6 +845,11 @@ mod tests {
         tool_state.set_brush_size_for_hand(PaintHand::Right, 9);
         tool_state.set_tool_for_hand(PaintHand::Left, PaintTool::Brush);
         tool_state.set_tool_for_hand(PaintHand::Right, PaintTool::Brush);
+        // Leftover selection targets (e.g. from SELECT AND MOVE) must be
+        // reset to the image by PAINTING, or the detailer paints nowhere
+        // useful.
+        tool_state.set_target_for_hand(PaintHand::Left, PaintTarget::Selection);
+        tool_state.set_target_for_hand(PaintHand::Right, PaintTarget::Selection);
 
         starters[0].apply_to_runtime(&mut tool_state);
 
@@ -858,6 +869,16 @@ mod tests {
         assert_eq!(tool_state.right_hand.weight_index, 3);
         assert_eq!(tool_state.brush_size_for_hand(PaintHand::Left), 7);
         assert_eq!(tool_state.brush_size_for_hand(PaintHand::Right), 9);
+        assert_eq!(
+            tool_state.hand_state(PaintHand::Left).target,
+            PaintTarget::Image,
+            "PAINTING must reset a leftover selection target to the image"
+        );
+        assert_eq!(
+            tool_state.hand_state(PaintHand::Right).target,
+            PaintTarget::Image,
+            "PAINTING must reset a leftover selection target to the image"
+        );
     }
 
     #[test]

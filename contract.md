@@ -25,6 +25,9 @@ Own the thaum painter as its own repo-shaped authoring boundary for ASCII scene 
 - `workers/`
   - default
 
+## cascade
+- profile: software
+
 ## contents
 - `contract.md`
   - repo contract

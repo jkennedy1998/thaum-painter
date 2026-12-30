@@ -31,6 +31,12 @@ pub struct PaintColorBlockModule {
     /// removes that color from the file palette — only while the block is
     /// clamped (indexed view on), where the pick is a palette entry.
     field_double_click: DoubleClick<[u8; 3]>,
+    /// Left-hand twin of `field_double_click`: a second left click
+    /// resolving to the same color inside the window adds that color to
+    /// the file palette — only while the block is unclamped (free-pick
+    /// mode), where the pick may be a new color. When clamped the pick
+    /// is already a palette entry, so double-left is assign-only.
+    field_double_click_left: DoubleClick<[u8; 3]>,
 }
 
 impl PaintColorBlockModule {
@@ -54,6 +60,7 @@ impl PaintColorBlockModule {
             last_synced_right_rgb: None,
             applied_palette: RefCell::new(applied_palette),
             field_double_click: DoubleClick::new(),
+            field_double_click_left: DoubleClick::new(),
         }
     }
 
@@ -157,15 +164,32 @@ impl Module for PaintColorBlockModule {
     fn on_pointer_event(&mut self, event: ModulePointerEvent) {
         match event {
             ModulePointerEvent::Click {
+                x,
+                y,
                 button: ModulePointerButton::Left,
-                ..
             } => {
                 self.active_hand = Some(PaintHand::Left);
                 self.sync_from_hand(PaintHand::Left);
+                // The color under this click, read before forwarding
+                // picks it: a double-left-click on the same free-pick
+                // color adds it to the file palette. The first click
+                // still assigns the hand.
+                let picked_rgb = self.inner.borrow().picked_rgb_at(x, y);
+                let clamped = self.inner.borrow().clamped();
                 let previous = self.inner.borrow().selected_rgb();
                 self.inner.borrow_mut().on_pointer_event(event);
                 if self.inner.borrow().selected_rgb() != previous {
                     self.apply_selected_color_to_hand(PaintHand::Left);
+                }
+                if !clamped {
+                    if let Some(rgb) = picked_rgb {
+                        if self
+                            .field_double_click_left
+                            .note_click(rgb, std::time::Instant::now())
+                        {
+                            self.tool_state.borrow_mut().add_file_palette_color(rgb);
+                        }
+                    }
                 }
             }
             ModulePointerEvent::Click {
@@ -212,6 +236,7 @@ impl Module for PaintColorBlockModule {
             }
             ModulePointerEvent::Leave => {
                 self.field_double_click.clear();
+                self.field_double_click_left.clear();
                 self.inner.borrow_mut().on_pointer_event(event);
             }
             _ => self.inner.borrow_mut().on_pointer_event(event),
@@ -445,6 +470,117 @@ mod tests {
             });
         }
 
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
+    }
+
+    #[test]
+    fn double_left_click_in_free_pick_mode_adds_the_picked_color() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        module.inner.borrow_mut().set_clamped(false);
+        let left_click_field = |module: &mut PaintColorBlockModule| {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Left,
+            });
+        };
+
+        // One left click assigns the left hand and adds nothing.
+        left_click_field(&mut module);
+        let picked = module.inner.borrow().selected_rgb();
+        let before = tool_state.borrow().file_palette.len();
+        assert!(!tool_state.borrow().file_palette.contains(&picked));
+
+        // The second left click on the same free-pick color adds it to
+        // the file palette; the hand keeps the color.
+        left_click_field(&mut module);
+        let state = tool_state.borrow();
+        assert_eq!(state.file_palette.len(), before + 1);
+        assert!(state.file_palette.contains(&picked));
+        assert_eq!(
+            state.left_hand.color,
+            PaintColor::flat_rgb(picked[0], picked[1], picked[2])
+        );
+    }
+
+    #[test]
+    fn double_left_click_when_clamped_adds_nothing_new() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        let before = tool_state.borrow().file_palette.len();
+
+        for _ in 0..2 {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Left,
+            });
+        }
+
+        // Clamped picks are already palette entries: assign-only, so
+        // the palette is unchanged (dedup would be a no-op anyway).
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
+        let picked = module.inner.borrow().selected_rgb();
+        assert!(tool_state.borrow().file_palette.contains(&picked));
+        assert_eq!(
+            tool_state.borrow().left_hand.color,
+            PaintColor::flat_rgb(picked[0], picked[1], picked[2])
+        );
+    }
+
+    #[test]
+    fn single_left_click_in_free_pick_mode_only_assigns_the_hand() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        module.inner.borrow_mut().set_clamped(false);
+        let before = tool_state.borrow().file_palette.len();
+
+        module.on_pointer_event(ModulePointerEvent::Click {
+            x: 4,
+            y: 5,
+            button: ModulePointerButton::Left,
+        });
+
+        let picked = module.inner.borrow().selected_rgb();
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
+        assert!(!tool_state.borrow().file_palette.contains(&picked));
+        assert_eq!(
+            tool_state.borrow().left_hand.color,
+            PaintColor::flat_rgb(picked[0], picked[1], picked[2])
+        );
+    }
+
+    #[test]
+    fn both_hands_double_click_on_the_same_block_add_and_remove() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut module =
+            PaintColorBlockModule::new("block", rect(), tool_state.clone(), UiPalette::default());
+        let before = tool_state.borrow().file_palette.len();
+
+        // Left hand, free-pick: double-left adds the picked color.
+        module.inner.borrow_mut().set_clamped(false);
+        for _ in 0..2 {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Left,
+            });
+        }
+        assert_eq!(tool_state.borrow().file_palette.len(), before + 1);
+
+        // Right hand, clamped: double-right removes an indexed color.
+        module.inner.borrow_mut().set_clamped(true);
+        for _ in 0..2 {
+            module.on_pointer_event(ModulePointerEvent::Click {
+                x: 4,
+                y: 5,
+                button: ModulePointerButton::Right,
+            });
+        }
         assert_eq!(tool_state.borrow().file_palette.len(), before);
     }
 

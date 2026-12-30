@@ -62,6 +62,13 @@ pub struct PaintColorPickerModule {
     /// right click on the same swatch inside the window removes that
     /// indexed color, the direct-manipulation twin of the strip's `-`.
     swatch_double_click: DoubleClick<[u8; 3]>,
+    /// Double-left-click detection on swatches: a second left click on
+    /// the same ghost swatch (a hand color not yet indexed) adds it to
+    /// the file palette, the direct-manipulation twin of the strip's `+`.
+    ghost_double_click: DoubleClick<[u8; 3]>,
+    /// The ghost hand colors the inner picker currently draws, so a hand
+    /// color change re-seeds the ghosts on the next pass.
+    applied_ghosts: RefCell<Vec<[u8; 3]>>,
 }
 
 impl PaintColorPickerModule {
@@ -86,6 +93,8 @@ impl PaintColorPickerModule {
             color_entry,
             applied_palette: RefCell::new(applied_palette),
             swatch_double_click: DoubleClick::new(),
+            ghost_double_click: DoubleClick::new(),
+            applied_ghosts: RefCell::new(Vec::new()),
         }
     }
 
@@ -106,11 +115,26 @@ impl PaintColorPickerModule {
     /// color is still in the list.
     fn sync_palette(&self) {
         let live = self.tool_state.borrow().file_palette.clone();
-        if *self.applied_palette.borrow() == live {
-            return;
+        if *self.applied_palette.borrow() != live {
+            self.inner.borrow_mut().set_indexed_palette(&live);
+            *self.applied_palette.borrow_mut() = live.clone();
         }
-        self.inner.borrow_mut().set_indexed_palette(&live);
-        *self.applied_palette.borrow_mut() = live;
+        // Ghosts: both hands' colors that are not indexed yet, drawn as
+        // half-blocks sorted into the bands by the inner picker.
+        let state = self.tool_state.borrow();
+        let ghosts: Vec<[u8; 3]> = [PaintHand::Left, PaintHand::Right]
+            .into_iter()
+            .map(|hand| {
+                let rgb = state.hand_state(hand).color.preview_rgb();
+                [rgb.0, rgb.1, rgb.2]
+            })
+            .filter(|rgb| !live.contains(rgb))
+            .collect();
+        drop(state);
+        if *self.applied_ghosts.borrow() != ghosts {
+            self.inner.borrow_mut().set_ghost_rgbs(&ghosts);
+            *self.applied_ghosts.borrow_mut() = ghosts;
+        }
     }
 
     /// Whether the in-place color entry is open right now.
@@ -141,15 +165,28 @@ impl PaintColorPickerModule {
         let removed_position = {
             let inner = self.inner.borrow();
             inner
-                .display_order()
+                .display_entries()
                 .iter()
-                .position(|&index| inner.indexed_palette()[index] == rgb)
+                .position(|entry| !entry.ghost && entry.rgb == rgb)
         };
         self.tool_state.borrow_mut().remove_file_palette_color(rgb);
         self.color_entry.borrow_mut().take();
         self.sync_palette();
         if let Some(position) = removed_position {
-            self.inner.borrow_mut().select_display_position(position);
+            // Carry the selection to the next indexed entry at or after
+            // the removed slot (ghosts sort in too and may take the slot).
+            let next_indexed = self
+                .inner
+                .borrow()
+                .display_entries()
+                .iter()
+                .enumerate()
+                .skip(position)
+                .find(|(_, entry)| !entry.ghost)
+                .map(|(index, _)| index);
+            if let Some(index) = next_indexed {
+                self.inner.borrow_mut().select_display_position(index);
+            }
         }
     }
 
@@ -401,6 +438,7 @@ impl Module for PaintColorPickerModule {
     fn on_pointer_event(&mut self, event: ModulePointerEvent) {
         if matches!(event, ModulePointerEvent::Leave) {
             self.swatch_double_click.clear();
+            self.ghost_double_click.clear();
         }
         if let ModulePointerEvent::Click {
             x,
@@ -442,6 +480,17 @@ impl Module for PaintColorPickerModule {
             } => self.inner.borrow().rgb_at(x, y),
             _ => None,
         };
+        // The swatch under a left click, read before forwarding selects
+        // it: a double-left-click on a ghost (unindexed) swatch adds it
+        // to the file palette. The first click still assigns the hand.
+        let left_clicked_rgb = match event {
+            ModulePointerEvent::Click {
+                x,
+                y,
+                button: ModulePointerButton::Left,
+            } => self.inner.borrow().rgb_at(x, y),
+            _ => None,
+        };
         let previous = self.inner.borrow().selected_rgb();
         self.inner.borrow_mut().on_pointer_event(event);
         // Any click that is not a strip click closes an open entry.
@@ -460,12 +509,27 @@ impl Module for PaintColorPickerModule {
                 .set_color_for_hand(hand, PaintColor::flat_rgb(rgb[0], rgb[1], rgb[2]));
         }
         if hand == PaintHand::Right {
+            // Only indexed swatches can be removed; a double-right on a
+            // ghost (selected-but-not-in-palette) is assign-only.
             if let Some(clicked) = right_clicked_rgb {
-                if self
-                    .swatch_double_click
-                    .note_click(clicked, std::time::Instant::now())
+                if self.tool_state.borrow().file_palette.contains(&clicked)
+                    && self
+                        .swatch_double_click
+                        .note_click(clicked, std::time::Instant::now())
                 {
                     self.remove_palette_color(clicked);
+                }
+            }
+        }
+        if hand == PaintHand::Left {
+            if let Some(clicked) = left_clicked_rgb {
+                if !self.tool_state.borrow().file_palette.contains(&clicked)
+                    && self
+                        .ghost_double_click
+                        .note_click(clicked, std::time::Instant::now())
+                {
+                    self.tool_state.borrow_mut().add_file_palette_color(clicked);
+                    self.sync_palette();
                 }
             }
         }
@@ -540,25 +604,45 @@ mod tests {
     }
 
     /// The x of a swatch's click column given its display order position.
-    fn click_x_for_display_position(position: i32) -> i32 {
-        1 + position
+    fn click_position(this: &PaintColorPickerModule, position: i32) -> (i32, i32) {
+        // Ask the inner picker where a display slot lands in its own
+        // layout (block size, ghost insertion); sync first so ghosts
+        // are seeded before the layout is computed.
+        this.sync_palette();
+        this.inner.borrow().display_position(position as usize)
     }
 
-    fn click_y_for_top_row() -> i32 {
-        // The swatch grid is anchored to the content area's top and the
-        // strip's footer reserve only clips its capacity, so the top swatch
-        // row's local y is unchanged by the strip: rect height 8 minus the
-        // 1-cell inset and the 2-row header reserve leaves 5 content rows,
-        // and the first display row sits at local y = 5.
-        rect().y0 + 5
+    fn click_x_for_display_position(this: &PaintColorPickerModule, position: i32) -> i32 {
+        click_position(this, position).0
+    }
+
+    fn click_y_for_display_position(this: &PaintColorPickerModule, position: i32) -> i32 {
+        click_position(this, position).1
     }
 
     fn click(color_entry: &mut PaintColorPickerModule, x: i32, y: i32) {
-        color_entry.on_pointer_event(ModulePointerEvent::Click {
-            x,
-            y,
-            button: ModulePointerButton::Left,
-        });
+        click_button(color_entry, x, y, ModulePointerButton::Left);
+    }
+
+    fn click_button(
+        this: &mut PaintColorPickerModule,
+        x: i32,
+        y: i32,
+        button: ModulePointerButton,
+    ) {
+        this.on_pointer_event(ModulePointerEvent::Click { x, y, button });
+    }
+
+    /// The display position of the ghost entry for `rgb`, syncing first
+    /// so hand colors are seeded as ghosts.
+    fn ghost_position(this: &PaintColorPickerModule, rgb: [u8; 3]) -> i32 {
+        this.sync_palette();
+        this.inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .position(|entry| entry.ghost && entry.rgb == rgb)
+            .expect("a ghost entry for the hand color") as i32
     }
 
     #[test]
@@ -567,11 +651,8 @@ mod tests {
         let mut this = module(&tool_state);
 
         // display position 2, top content row
-        click(
-            &mut this,
-            click_x_for_display_position(2),
-            click_y_for_top_row(),
-        );
+        let (click_x, click_y) = click_position(&this, 2);
+            click(&mut this, click_x, click_y);
 
         let state = tool_state.borrow();
         let expected = legacy_indexed_palette()[this.inner.borrow().display_order()[2]];
@@ -587,9 +668,10 @@ mod tests {
         let tool_state = Rc::new(RefCell::new(ToolState::default()));
         let mut this = module(&tool_state);
 
+        let (click_x, click_y) = click_position(&this, 3);
         this.on_pointer_event(ModulePointerEvent::Click {
-            x: click_x_for_display_position(3),
-            y: click_y_for_top_row(),
+            x: click_x,
+            y: click_y,
             button: ModulePointerButton::Right,
         });
 
@@ -717,11 +799,8 @@ mod tests {
         let tool_state = Rc::new(RefCell::new(ToolState::default()));
         let mut this = module(&tool_state);
         // Click display position 2, which also makes it the active hand color.
-        click(
-            &mut this,
-            click_x_for_display_position(2),
-            click_y_for_top_row(),
-        );
+        let (click_x, click_y) = click_position(&this, 2);
+            click(&mut this, click_x, click_y);
         let selected = this
             .inner
             .borrow()
@@ -749,11 +828,17 @@ mod tests {
     fn minus_carries_the_selection_to_the_color_taking_the_removed_slot() {
         let tool_state = Rc::new(RefCell::new(ToolState::default()));
         let mut this = module(&tool_state);
-        click(
-            &mut this,
-            click_x_for_display_position(2),
-            click_y_for_top_row(),
-        );
+        // Click the first indexed entry (ghosts sort in too, so a fixed
+        // display position may land on a ghost).
+        let first_indexed = this
+            .inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .position(|entry| !entry.ghost)
+            .expect("an indexed entry exists") as i32;
+        let (click_x, click_y) = click_position(&this, first_indexed);
+        click(&mut this, click_x, click_y);
         let removed = this
             .inner
             .borrow()
@@ -761,8 +846,13 @@ mod tests {
             .expect("a swatch was clicked");
         let successor = {
             let inner = this.inner.borrow();
-            let order = inner.display_order();
-            inner.indexed_palette()[order[3]]
+            inner
+                .display_entries()
+                .iter()
+                .skip(first_indexed as usize + 1)
+                .find(|entry| !entry.ghost)
+                .expect("a next indexed entry exists")
+                .rgb
         };
 
         click(
@@ -789,8 +879,8 @@ mod tests {
         let mut this = module(&tool_state);
         let right_click_swatch = |this: &mut PaintColorPickerModule, position: i32| {
             this.on_pointer_event(ModulePointerEvent::Click {
-                x: click_x_for_display_position(position),
-                y: click_y_for_top_row(),
+                x: click_x_for_display_position(this, position),
+                y: click_y_for_display_position(this, position),
                 button: ModulePointerButton::Right,
             });
         };
@@ -818,6 +908,172 @@ mod tests {
     }
 
     #[test]
+    fn double_left_click_on_a_ghost_adds_it_and_keeps_the_hand_color() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        let ghost = [12u8, 34, 56];
+        assert!(!tool_state.borrow().file_palette.contains(&ghost));
+        tool_state.borrow_mut().set_color_for_hand(
+            PaintHand::Left,
+            PaintColor::flat_rgb(ghost[0], ghost[1], ghost[2]),
+        );
+        let (x, y) = click_position(&this, ghost_position(&this, ghost));
+        let before = tool_state.borrow().file_palette.len();
+
+        // First left click: assigns the left hand, adds nothing.
+        click(&mut this, x, y);
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
+        assert!(!tool_state.borrow().file_palette.contains(&ghost));
+
+        // Second left click on the same ghost: adds it to the palette.
+        click(&mut this, x, y);
+        let state = tool_state.borrow();
+        assert_eq!(state.file_palette.len(), before + 1);
+        assert!(state.file_palette.contains(&ghost));
+        assert_eq!(
+            state.left_hand.color,
+            PaintColor::flat_rgb(ghost[0], ghost[1], ghost[2])
+        );
+        // Now indexed, it no longer draws as a ghost.
+        this.draw();
+        assert!(!this
+            .inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .any(|entry| entry.ghost && entry.rgb == ghost));
+    }
+
+    #[test]
+    fn double_left_click_on_an_indexed_swatch_adds_nothing() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        let first_indexed = this
+            .inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .position(|entry| !entry.ghost)
+            .expect("an indexed entry exists") as i32;
+        let (x, y) = click_position(&this, first_indexed);
+        let before = tool_state.borrow().file_palette.len();
+
+        click(&mut this, x, y);
+        click(&mut this, x, y);
+
+        assert_eq!(tool_state.borrow().file_palette.len(), before);
+    }
+
+    #[test]
+    fn double_right_click_on_a_ghost_removes_nothing() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        let ghost = [12u8, 34, 56];
+        assert!(!tool_state.borrow().file_palette.contains(&ghost));
+        tool_state.borrow_mut().set_color_for_hand(
+            PaintHand::Right,
+            PaintColor::flat_rgb(ghost[0], ghost[1], ghost[2]),
+        );
+        let (x, y) = click_position(&this, ghost_position(&this, ghost));
+        let before = tool_state.borrow().file_palette.len();
+
+        click_button(&mut this, x, y, ModulePointerButton::Right);
+        click_button(&mut this, x, y, ModulePointerButton::Right);
+
+        let state = tool_state.borrow();
+        assert_eq!(state.file_palette.len(), before);
+        assert_eq!(
+            state.right_hand.color,
+            PaintColor::flat_rgb(ghost[0], ghost[1], ghost[2])
+        );
+    }
+
+    #[test]
+    fn both_hands_show_as_ghosts_sorted_by_lightness_not_appended() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        let light = [200u8, 200, 200];
+        let dark = [100u8, 100, 100];
+        for rgb in [light, dark] {
+            assert!(!tool_state.borrow().file_palette.contains(&rgb));
+        }
+        tool_state.borrow_mut().set_color_for_hand(
+            PaintHand::Left,
+            PaintColor::flat_rgb(light[0], light[1], light[2]),
+        );
+        tool_state.borrow_mut().set_color_for_hand(
+            PaintHand::Right,
+            PaintColor::flat_rgb(dark[0], dark[1], dark[2]),
+        );
+
+        this.draw();
+        let entries = this.inner.borrow().display_entries();
+        let ghosts: Vec<[u8; 3]> = entries
+            .iter()
+            .filter(|entry| entry.ghost)
+            .map(|entry| entry.rgb)
+            .collect();
+        assert_eq!(ghosts, vec![light, dark], "lightness-band order");
+        // The dark ghost is not appended at the end: a darker indexed
+        // color (or any indexed color) follows it in display order.
+        let dark_pos = entries.iter().position(|e| e.rgb == dark).unwrap();
+        assert!(dark_pos + 1 < entries.len());
+        // Both draw as half-blocks.
+        let group = this.draw();
+        assert!(group
+            .cells
+            .values()
+            .any(|cell| cell.graphic == CellGraphic::Glyph('▒')));
+    }
+
+    #[test]
+    fn a_removed_color_becomes_a_sorted_ghost_while_the_hand_keeps_it() {
+        let tool_state = Rc::new(RefCell::new(ToolState::default()));
+        let mut this = module(&tool_state);
+        // Pick a mid-lightness indexed color: one with a darker indexed
+        // neighbor remaining after removal, so the ghost must sort in
+        // rather than land at the end.
+        let target = {
+            let entries = this.inner.borrow().display_entries();
+            let indexed: Vec<[u8; 3]> = entries
+                .iter()
+                .filter(|e| !e.ghost)
+                .map(|e| e.rgb)
+                .collect();
+            let value = |rgb: [u8; 3]| *rgb.iter().max().unwrap();
+            let darkest = value(*indexed.iter().min_by_key(|&&rgb| value(rgb)).unwrap());
+            *indexed
+                .iter()
+                .find(|&&rgb| value(rgb) > darkest)
+                .expect("a non-darkest indexed color")
+        };
+        let position = this
+            .inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .position(|e| !e.ghost && e.rgb == target)
+            .unwrap() as i32;
+        let (x, y) = click_position(&this, position);
+
+        click_button(&mut this, x, y, ModulePointerButton::Right);
+        click_button(&mut this, x, y, ModulePointerButton::Right);
+
+        assert!(!tool_state.borrow().file_palette.contains(&target));
+        assert_eq!(
+            tool_state.borrow().right_hand.color,
+            PaintColor::flat_rgb(target[0], target[1], target[2])
+        );
+        this.draw();
+        let entries = this.inner.borrow().display_entries();
+        let ghost_pos = entries
+            .iter()
+            .position(|e| e.ghost && e.rgb == target)
+            .expect("removed color draws as a ghost");
+        assert!(ghost_pos + 1 < entries.len(), "ghost sorted in, not appended");
+    }
+
+    #[test]
     fn minus_refuses_to_remove_the_last_remaining_color() {
         let tool_state = Rc::new(RefCell::new(ToolState::default()));
         let mut this = module(&tool_state);
@@ -828,11 +1084,15 @@ mod tests {
         }
         this.draw();
         let last = tool_state.borrow().file_palette[0];
-        click(
-            &mut this,
-            click_x_for_display_position(0),
-            click_y_for_top_row(),
-        );
+        let first_indexed = this
+            .inner
+            .borrow()
+            .display_entries()
+            .iter()
+            .position(|entry| !entry.ghost)
+            .expect("an indexed entry exists") as i32;
+        let (click_x, click_y) = click_position(&this, first_indexed);
+        click(&mut this, click_x, click_y);
         assert_eq!(this.inner.borrow().selected_rgb(), Some(last));
 
         click(
@@ -947,12 +1207,10 @@ mod tests {
         );
         assert!(this.color_entry_is_open());
         // A swatch click (outside the strip rows) closes the entry.
-        let position = this.inner.borrow().display_order()[0] as i32;
-        click(
-            &mut this,
-            click_x_for_display_position(position),
-            click_y_for_top_row(),
-        );
+        let position = this.inner.borrow().display_entries()[0].rgb;
+        let (click_x, click_y) = click_position(&this, 0);
+        let _ = position;
+        click(&mut this, click_x, click_y);
 
         assert!(!this.color_entry_is_open());
     }
